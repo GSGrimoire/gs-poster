@@ -30,7 +30,7 @@ before(async () => {
       const UPLOADS = { get: async () => ({ body: stream, size: bytes.length,
         arrayBuffer() { throw new Error("buffering is not allowed"); } }) };
       const IMAGES = { input(input) {
-        if (input !== stream) throw new Error("private object stream was replaced");
+        if (!(input instanceof ReadableStream)) throw new Error("preview was buffered");
         return { transform(options) {
           if (options.width !== 112 || options.height !== 112 || options.fit !== "scale-down")
             throw new Error("unexpected preview dimensions");
@@ -86,17 +86,17 @@ test("the real Worker streams private upload and GitHub images inside the curren
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("Content-Type"), "image/png");
   assert.equal(response.headers.get("X-Content-Type-Options"), "nosniff");
-  assert.equal(response.headers.get("Cache-Control"), "private, max-age=86400, immutable");
+  assert.equal(response.headers.get("Cache-Control"), "private, no-store");
   assert.equal(response.headers.get("Vary"), "Cookie");
   assert.deepEqual(new Uint8Array(await response.arrayBuffer()), png);
   const mutable = await get(imagePreviewUrl(post.id, 1, github, "facebook"));
   assert.equal(mutable.status, 200);
-  assert.equal(mutable.headers.get("Cache-Control"), "private, max-age=300");
+  assert.equal(mutable.headers.get("Cache-Control"), "private, no-store");
   assert.equal(mutable.headers.get("Content-Type"), "image/png");
   assert.deepEqual(new Uint8Array(await mutable.arrayBuffer()), png);
 });
 
-test("a slot reorder changes the long-lived URL and an old version cannot select the old object", async () => {
+test("a slot reorder changes the versioned URL and the previous URL cannot select the old object", async () => {
   const post = await draft([upload(first), upload(second)]);
   const previous = imagePreviewUrl(post.id, 0, upload(first), "facebook");
   const previousResponse = await get(previous);
@@ -107,20 +107,20 @@ test("a slot reorder changes the long-lived URL and an old version cannot select
   assert.equal(stale.status, 404);
   assert.equal(stale.headers.get("Cache-Control"), "no-store");
   const current = await get(imagePreviewUrl(post.id, 0, upload(second), "facebook"));
-  assert.equal(current.headers.get("Cache-Control"), "private, max-age=86400, immutable");
+  assert.equal(current.headers.get("Cache-Control"), "private, no-store");
   assert.deepEqual(new Uint8Array(await current.arrayBuffer()), new Uint8Array([...png, 7]));
   const legacy = await get(`/media/${post.id}/0?platform=facebook`);
-  assert.equal(legacy.headers.get("Cache-Control"), "private, max-age=300");
+  assert.equal(legacy.headers.get("Cache-Control"), "private, no-store");
   await legacy.arrayBuffer();
 });
 
-test("the thumbnail transformer receives the private object stream directly", async () => {
+test("the thumbnail transformer receives a stream and returns an uncached response", async () => {
   const post = await draft([upload(first)]);
   const path = imagePreviewUrl(post.id, 0, upload(first), "facebook", true);
   const response = await get(path, { ...signedIn, "x-local-image-fixture": "transform" });
   assert.equal(response.status, 200);
   assert.equal(response.headers.get("Content-Type"), "image/webp");
-  assert.equal(response.headers.get("Cache-Control"), "private, max-age=86400, immutable");
+  assert.equal(response.headers.get("Cache-Control"), "private, no-store");
   assert.deepEqual(new Uint8Array(await response.arrayBuffer()), png);
 });
 
@@ -132,6 +132,33 @@ test("an oversized private image is refused from object metadata", async () => {
   } } } as unknown as Env;
   await assert.rejects(openImageStream(env, upload(first)), /exceeds 10 MB/);
   assert.equal(cancelled, true);
+});
+
+test("a private preview delivers exactly the byte limit", async () => {
+  const bytes = new Uint8Array(MAX_IMAGE_BYTES);
+  const env = { UPLOADS: { async get() {
+    return { size: bytes.length, body: new Response(bytes).body };
+  } } } as unknown as Env;
+  const image = await openImageStream(env, upload(first));
+  assert.equal((await new Response(image.body).arrayBuffer()).byteLength, MAX_IMAGE_BYTES);
+});
+
+test("a private preview cancels the source if actual bytes exceed the limit despite its reported size", async () => {
+  let markCancelled!: () => void;
+  const cancelled = new Promise<void>(resolve => { markCancelled = resolve; });
+  const env = { UPLOADS: { async get() {
+    return { size: png.length, body: new ReadableStream({
+      start(controller) {
+        controller.enqueue(new Uint8Array(MAX_IMAGE_BYTES));
+        controller.enqueue(new Uint8Array(1));
+      },
+      cancel() { markCancelled(); },
+    }) };
+  } } } as unknown as Env;
+  const reader = (await openImageStream(env, upload(first))).body.getReader();
+  assert.equal((await reader.read()).value?.byteLength, MAX_IMAGE_BYTES);
+  await assert.rejects(reader.read(), /exceeds 10 MB/);
+  await cancelled;
 });
 
 test("the editor and read-only review link thumbnails to the original; unavailable transforms fall back privately", async () => {

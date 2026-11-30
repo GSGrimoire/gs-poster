@@ -29,23 +29,32 @@ export function parseGitHubUrl(input: string): GitHubRef | null {
   } catch {
     return null;
   }
-  if (u.protocol !== "https:") return null;
+  if (u.protocol !== "https:" || u.username || u.password || u.port) return null;
   let seg: string[];
   try { seg = u.pathname.split("/").filter(Boolean).map(decodeURIComponent); }
   catch { return null; }
+  const [owner, repo] = seg;
+  if (!owner || !repo || !/^[a-z0-9_-]+$/i.test(owner) || !/^[a-z0-9_.-]+$/i.test(repo) ||
+      repo === "." || repo === "..") return null;
+  let revisionIndex: number;
   if (u.hostname === "raw.githubusercontent.com") {
-    if (seg.length < 4) return null;
-    const [owner, repo] = seg;
-    if (seg[2] === "refs" && (seg[3] === "heads" || seg[3] === "tags") && seg.length >= 6) {
-      return { owner, repo, ref: seg[4], path: seg.slice(5).join("/") };
-    }
-    return { owner, repo, ref: seg[2], path: seg.slice(3).join("/") };
-  }
-  if (u.hostname === "github.com") {
-    if (seg.length < 5 || (seg[2] !== "blob" && seg[2] !== "raw")) return null;
-    return { owner: seg[0], repo: seg[1], ref: seg[3], path: seg.slice(4).join("/") };
-  }
-  return null;
+    revisionIndex = seg[2] === "refs" && (seg[3] === "heads" || seg[3] === "tags") && seg.length >= 6 ? 4 : 2;
+  } else if (u.hostname === "github.com" && (seg[2] === "blob" || seg[2] === "raw")) {
+    revisionIndex = 3;
+  } else return null;
+  const ref = seg[revisionIndex];
+  const path = seg.slice(revisionIndex + 1);
+  const invalidSegment = (part: string) => !part || part === "." || part === ".." || /[\\\x00-\x1f\x7f]/.test(part);
+  if (!ref || invalidSegment(ref) || !path.length || path.some(part => invalidSegment(part) || part.includes("/")))
+    return null;
+  return { owner, repo, ref, path: path.join("/") };
+}
+
+/** An authenticated fallback can only read repositories explicitly configured on the Worker. */
+export function allowsPrivateGitHubMedia(env: Env, ref: GitHubRef): boolean {
+  const requested = (ref.owner + "/" + ref.repo).toLowerCase();
+  return [env.GITHUB_STAGING_REPO, ...(env.GITHUB_READ_REPOS ?? "").split(",")]
+    .some(repo => repo?.trim().toLowerCase() === requested);
 }
 
 export function imageType(path: string): string | null {
@@ -87,7 +96,7 @@ async function openGitHubImage(env: Env, url: string) {
   });
   // Private files: only the fixed GitHub API host receives the read token.
   // A redirect is rejected, never followed with Authorization headers.
-  if (!res.ok && env.GITHUB_READ_TOKEN) {
+  if (!res.ok && env.GITHUB_READ_TOKEN && allowsPrivateGitHubMedia(env, ref)) {
     await res.body?.cancel().catch(() => undefined);
     res = await fetch(
       `https://api.github.com/repos/${ref.owner}/${ref.repo}/contents/${encPath}?ref=${encodeURIComponent(ref.ref)}`,
@@ -104,7 +113,7 @@ async function openGitHubImage(env: Env, url: string) {
   }
   if (!res.ok) {
     await res.body?.cancel().catch(() => undefined);
-    const hint = env.GITHUB_READ_TOKEN ? "" : " If the repo is private, add the GITHUB_READ_TOKEN secret.";
+    const hint = " Private media needs a configured repository and read-only token.";
     throw new Error(`Could not fetch ${ref.owner}/${ref.repo}/${ref.path} (HTTP ${res.status}).${hint}`);
   }
   const len = Number(res.headers.get("content-length") || 0);
@@ -114,6 +123,18 @@ async function openGitHubImage(env: Env, url: string) {
   }
   if (!res.body) throw new Error(`No image body returned for ${name}.`);
   return { body: res.body, type, name };
+}
+
+function limitImageBody(source: ReadableStream<Uint8Array>, tooLarge: string): ReadableStream<Uint8Array> {
+  // Count decoded bytes even when the source reports a size.
+  let size = 0;
+  return source.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
+    transform(chunk, controller) {
+      size += chunk.byteLength;
+      if (size > MAX_IMAGE_BYTES) throw new Error(tooLarge);
+      controller.enqueue(chunk);
+    },
+  }));
 }
 
 /** For authenticated previews. Publishing callers still use fetchImage. */
@@ -127,20 +148,10 @@ export async function openImageStream(env: Env, url: string): Promise<{ body: Re
       await object.body.cancel().catch(() => undefined);
       throw new Error("Uploaded image exceeds 10 MB.");
     }
-    return { body: object.body, type };
+    return { body: limitImageBody(object.body, "Uploaded image exceeds 10 MB."), type };
   }
   const image = await openGitHubImage(env, url);
-  // Count decoded bytes even if a Content-Length was supplied. It can be
-  // absent, incorrect or describe the encoded rather than the decoded body.
-  let size = 0;
-  const body = image.body.pipeThrough(new TransformStream<Uint8Array, Uint8Array>({
-    transform(chunk, controller) {
-      size += chunk.byteLength;
-      if (size > MAX_IMAGE_BYTES) throw new Error(`${image.name} is over 10 MB.`);
-      controller.enqueue(chunk);
-    },
-  }));
-  return { body, type: image.type };
+  return { body: limitImageBody(image.body, `${image.name} is over 10 MB.`), type: image.type };
 }
 
 export async function fetchImage(env: Env, url: string): Promise<ImageBytes> {

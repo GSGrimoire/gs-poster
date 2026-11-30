@@ -1474,13 +1474,12 @@ async function mediaProxy(
     platform==="bluesky"?(p?.bluesky ?? p?.bluesky_paused)?.images[n]?.url:
     platform==="facebook"?p?.images[n]:
     p?.images[n] ?? p?.bluesky?.images[n]?.url ?? (p?tiktokMedia(p).images[n]:null);
-  // A version can only validate the image attached to this slot. A reorder
-  // must never cache a replacement under the old image's immutable URL.
+  // A versioned URL only identifies the image currently attached to this slot.
   if (!url || (version !== null && version !== imageVersion(url))) {
     return new Response("Not found", { status: 404, headers: { "Cache-Control": "no-store" } });
   }
   const headers = {
-    "Cache-Control": version ? "private, max-age=86400, immutable" : "private, max-age=300",
+    "Cache-Control": "private, no-store",
     "Vary": "Cookie",
     "X-Content-Type-Options": "nosniff",
   };
@@ -1507,6 +1506,6 @@ async function mediaProxy(
     }
     return new Response(img.body, { headers: { ...headers, "Content-Type": img.type } });
   } catch (e) {
-    return new Response(e instanceof Error ? e.message : "Could not load image", { status: 502 });
+    return new Response(e instanceof Error ? e.message : "Could not load image", { status: 502, headers });
   }
 }
