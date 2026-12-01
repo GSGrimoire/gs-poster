@@ -190,3 +190,15 @@ test("rejected and cancelled posts are not offered, and pressing changes nothing
   assert.equal(after?.approved_at,null);
   assert.equal(after?.bluesky?.status,"draft");
 });
+
+test("the X card offers up to four of the post's photos to download, copy or share",async()=>{
+  const {renderXPhotos,renderXCard,X_SHARE_JS:js}=await import("../src/x-share.ts");
+  const imgs=Array.from({length:6},(_,i)=>"upload://"+String(i).repeat(32)+".png");
+  const html=renderXPhotos({id:"p_abc",images:imgs,tiktok_images:null,bluesky:null,instagram:null,video:null,tiktok_video:null} as any);
+  assert.equal((html.match(/data-x-photo="/g)??[]).length,4);
+  assert.match(html,/\/media\/p_abc\/0\?platform=pool/);
+  assert.match(html,/Share with photos/);
+  assert.equal(renderXPhotos({id:"p_abc",images:[],tiktok_images:null,bluesky:null,instagram:null} as any),"");
+  assert.doesNotThrow(()=>new Function(js));
+  assert.equal(typeof renderXCard,"function");
+});

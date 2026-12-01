@@ -276,3 +276,10 @@ test("the editor only warns about a soft Instagram photo above a 1.25 times enla
   assert.equal((DRAFT_EDITOR_JS.match(/enlarge > SOFT_ENLARGE/g)??[]).length,2);
   assert.doesNotMatch(DRAFT_EDITOR_JS,/enlarge > 1\.05/);
 });
+
+test("the Instagram editor retries a photo that fails to load and then says so",async()=>{
+  const {DRAFT_EDITOR_JS}=await import("../src/draft-editor.ts");
+  assert.match(DRAFT_EDITOR_JS,/im\.addEventListener\("error"/);
+  assert.match(DRAFT_EDITOR_JS,/tries < 3/);
+  assert.match(DRAFT_EDITOR_JS,/This photo could not be loaded/);
+});

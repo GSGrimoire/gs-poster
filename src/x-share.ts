@@ -16,6 +16,10 @@
 import { esc, helpTip } from "./html.ts";
 import type { Post } from "./db.ts";
 import { formatLocal } from "./time.ts";
+import { postPhotos } from "./draft-editor.ts";
+
+/** X attaches at most four photos to one post. */
+export const X_MAX_PHOTOS = 4;
 
 export interface XCompose { href: string; note: string; empty: boolean }
 
@@ -70,6 +74,28 @@ export function xAvailable(p: Post): boolean {
   return p.status !== "rejected" && p.status !== "cancelled";
 }
 
+/**
+ * X's composer link carries text and a link only, so photos cannot arrive with
+ * it. This tray gives the owner the post's first photos to download, copy (then
+ * paste into the X composer) or, on a phone, share straight to the X app. It
+ * reads the owner's own photos through the existing signed-in media route and
+ * sends nothing anywhere.
+ */
+export function renderXPhotos(p: Post): string {
+  const photos = postPhotos(p).slice(0, X_MAX_PHOTOS);
+  if (!photos.length) return "";
+  return `<div class="x-photos" data-x-photos>
+    <p class="hint">X cannot take photos from a link. Add these in X: copy one and paste it into the composer, or download them.</p>
+    <ul class="x-photo-list">${photos.map((_, i) => `<li data-x-photo="${i}">
+      <img src="/media/${esc(p.id)}/${i}?platform=pool" alt="Photo ${i + 1}" width="72" loading="lazy">
+      <a href="/media/${esc(p.id)}/${i}?platform=pool" download="gs-poster-${esc(p.id)}-photo-${i + 1}">Download photo ${i + 1}</a>
+      <button type="button" data-x-copy="${i}" hidden>Copy photo ${i + 1}</button></li>`).join("")}</ul>
+    <p><button type="button" data-x-share hidden>Share with photos</button></p>
+    <p class="hint" data-x-photo-status role="status" hidden></p>
+    ${p.video || p.tiktok_video ? `<p class="hint">The video is not included. Download it from its own card and add it in X.</p>` : ""}
+  </div>`;
+}
+
 export function renderXCard(p: Post, csrf: string, tz: string): string {
   if (!xAvailable(p)) return "";
   const source = xSource(p);
@@ -84,6 +110,7 @@ export function renderXCard(p: Post, csrf: string, tz: string): string {
     ${helpTip("Sharing on X", "Opens X with the text and link. Attach media and publish from X.")}
     <p class="hint" data-x-note${x.note ? "" : " hidden"}>${esc(x.note)}</p>
     <p class="hint media-error" data-x-error hidden></p>
+    ${renderXPhotos(p)}
   </section><script src="/x-share.js" defer></script>`;
 }
 
@@ -156,6 +183,55 @@ const xCompose = ${xCompose.toString()};
         error.hidden = false;
       });
   };
+  // Photos: X's link cannot carry them, so offer copy and share where the browser allows.
+  const photoStatus = card.querySelector("[data-x-photo-status]");
+  const say = (text) => { if (photoStatus) { photoStatus.textContent = text; photoStatus.hidden = !text; } };
+  const photoUrls = () => Array.from(card.querySelectorAll("[data-x-photo] img")).map((img) => img.getAttribute("src"));
+  const blobOf = async (url) => {
+    const res = await fetch(url, { credentials: "same-origin" });
+    if (!res.ok) throw new Error("Could not load the photo.");
+    return res.blob();
+  };
+  const asPng = async (blob) => {
+    if (blob.type === "image/png") return blob;
+    const bitmap = await createImageBitmap(blob);
+    const canvas = document.createElement("canvas");
+    canvas.width = bitmap.width; canvas.height = bitmap.height;
+    canvas.getContext("2d").drawImage(bitmap, 0, 0);
+    return new Promise((resolve, reject) => canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("Could not convert the photo."))), "image/png"));
+  };
+  if (navigator.clipboard && window.ClipboardItem) {
+    card.querySelectorAll("[data-x-copy]").forEach((button) => {
+      button.hidden = false;
+      button.addEventListener("click", async () => {
+        const url = photoUrls()[Number(button.dataset.xCopy)];
+        say("Copying...");
+        try {
+          const png = await asPng(await blobOf(url));
+          await navigator.clipboard.write([new ClipboardItem({ "image/png": png })]);
+          say("Copied. Click in the X composer and paste.");
+        } catch (e) { say(e instanceof Error ? e.message : "Could not copy. Use Download instead."); }
+      });
+    });
+  }
+  const shareButton = card.querySelector("[data-x-share]");
+  if (shareButton && navigator.canShare && navigator.share) {
+    shareButton.hidden = false;
+    shareButton.addEventListener("click", async () => {
+      say("Preparing photos...");
+      try {
+        const files = await Promise.all(photoUrls().map(async (url, i) => {
+          const blob = await blobOf(url);
+          return new File([blob], "photo-" + (i + 1) + (blob.type === "image/png" ? ".png" : blob.type === "image/gif" ? ".gif" : ".jpg"), { type: blob.type });
+        }));
+        refresh();
+        const text = (editor ? [enabled("bluesky") ? value("bs_caption") : "", enabled("facebook") ? value("message") : "", enabled("instagram") ? value("ig_caption") : "", enabled("tiktok") ? value("tiktok_caption") || value("message") : ""].find((c) => c.trim()) : "") || "";
+        if (!navigator.canShare({ files })) { say("This browser cannot share these photos. Use Copy or Download."); return; }
+        await navigator.share({ files, text });
+        say("");
+      } catch (e) { say(e && e.name === "AbortError" ? "" : "Could not share. Use Copy or Download instead."); }
+    });
+  }
   open.addEventListener("click", pressed);
   open.addEventListener("auxclick", (event) => { if (event.button === 1) pressed(); });
 })();

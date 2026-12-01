@@ -1070,11 +1070,22 @@ export const DRAFT_EDITOR_JS = INSTAGRAM_PLAN_JS + String.raw`
     const frame = () => (form.querySelector('input[name="ig_frame"]:checked') || {}).value || "4:5";
     const imgs = new Map();
     let uid = 0;
+    const failed = new Set();
+    const LOAD_FAILED = "This photo could not be loaded. Reload the page to try again.";
     function load(url) {
       if (!imgs.has(url)) {
-        const im = new Image();
+        const im = new Image(), src = srcOf(url);
+        let tries = 0;
         im.addEventListener("load", () => { igList.querySelectorAll("li").forEach(li => li.dataset.url === url && draw(li)); recheck(); });
-        im.src = srcOf(url);
+        // A photo that fails to load (a busy server, a dropped connection) is retried
+        // three times, then named on screen instead of leaving a blank frame.
+        im.addEventListener("error", () => {
+          if (tries < 3) { tries++; setTimeout(() => { im.src = src + (src.includes("?") ? "&" : "?") + "retry=" + tries; }, 1200 * tries); return; }
+          failed.add(url);
+          igList.querySelectorAll("li").forEach(li => { const w = li.dataset.url === url && li.querySelector("[data-ig-warn]"); if (w) w.textContent = LOAD_FAILED; });
+          recheck();
+        });
+        im.src = src;
         imgs.set(url, im);
       }
       return imgs.get(url);
@@ -1105,7 +1116,7 @@ export const DRAFT_EDITOR_JS = INSTAGRAM_PLAN_JS + String.raw`
       const warn = li.querySelector("[data-ig-warn]");
       const im = load(it.url), p = planFor(li);
       li.dataset.lowres = "";
-      if (!p) { warn.textContent = "Loading photo..."; return; }
+      if (!p) { warn.textContent = failed.has(it.url) ? LOAD_FAILED : "Loading photo..."; return; }
       ctx.imageSmoothingQuality = "high";
       ctx.drawImage(im, p.src.x, p.src.y, p.src.w, p.src.h, p.dst.x * k, p.dst.y * k, p.dst.w * k, p.dst.h * k);
       const enlarge = p.dst.w / p.src.w;
