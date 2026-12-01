@@ -1,0 +1,155 @@
+name: Agent review loop
+
+# Labels and comments only. No model runs here, nothing is merged or deployed,
+# no secrets are used, and it runs only on pull request events (no schedule).
+#
+# Codex reviews a PR and gets one automatic fix round. A PR that still has P0/P1
+# findings after the next review, or that touches governance files, gets the
+# needs-gus label. A scheduled Claude task turns needs-gus PRs into Asana
+# decision tasks. Merging stays with the independent ChatGPT reviewer, per CLAUDE.md.
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, ready_for_review]
+    branches: [main]
+  pull_request_review:
+    types: [submitted]
+
+permissions:
+  contents: read
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: agent-loop-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  loop:
+    # Skip drafts and pull requests from forks (their token is read-only).
+    if: >-
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      CODEX_LOGIN: ${{ vars.CODEX_REVIEWER_LOGIN || 'chatgpt-codex-connector[bot]' }}
+      MAX_ROUNDS: ${{ vars.AGENT_MAX_ROUNDS || '2' }}
+      AUTO_FIX: ${{ vars.AGENT_AUTO_FIX || 'true' }}
+    steps:
+      - uses: actions/github-script@v7
+        with:
+          script: |
+            const { owner, repo } = context.repo;
+            const env = process.env;
+            const MAX_ROUNDS = Number(env.MAX_ROUNDS) || 2;
+            const MARK = '<!-- agent-loop -->';
+
+            const LABELS = {
+              fixing: ['agent:fixing', 'fbca04', 'Codex asked to fix its review findings'],
+              rereview: ['agent:awaiting-review', 'c5def5', 'Fix pushed; waiting for the next Codex review'],
+              clean: ['agent:clean', '0e8a16', 'Latest Codex review on the current head found no P0/P1 issues'],
+              owner: ['needs-gus', 'd93f0b', 'Owner decision needed; a scheduled task raises it in Asana'],
+              full: ['review:full', 'b60205', 'Full review required before merge (AGENTS.md)'],
+            };
+
+            // Changes that need Gus's explicit go-ahead (CLAUDE.md: rules, deploy, config).
+            const GOVERNANCE = [
+              /^\.github\//, /^CLAUDE\.md$/, /^AGENTS\.md$/, /^wrangler\.jsonc?$/,
+              /^scripts\/prepare-deploy\.mjs$/, /(^|\/)\.dev\.vars/, /(^|\/)\.env/,
+            ];
+            // Source that is presentation only; every other file in src/ is a Full review.
+            const ROUTINE_SRC = /^src\/(html|favicon|calendar|validate|time)\.ts$/;
+            const isFull = (p) => (p.startsWith('src/') && !ROUTINE_SRC.test(p)) || /(^|\/)migrations?\//.test(p);
+
+            const hasLabel = (pr, key) => (pr.labels || []).some((l) => l.name === LABELS[key][0]);
+
+            async function ensureLabel(key) {
+              const [name, color, description] = LABELS[key];
+              try {
+                await github.rest.issues.getLabel({ owner, repo, name });
+              } catch (e) {
+                if (e.status !== 404) throw e;
+                await github.rest.issues.createLabel({ owner, repo, name, color, description });
+              }
+              return name;
+            }
+            async function addLabel(num, key) {
+              const name = await ensureLabel(key);
+              await github.rest.issues.addLabels({ owner, repo, issue_number: num, labels: [name] });
+            }
+            async function removeLabel(num, key) {
+              try {
+                await github.rest.issues.removeLabel({ owner, repo, issue_number: num, name: LABELS[key][0] });
+              } catch (e) {
+                if (e.status !== 404) throw e;
+              }
+            }
+            async function say(num, text) {
+              await github.rest.issues.createComment({ owner, repo, issue_number: num, body: `${text}\n\n${MARK}` });
+            }
+            async function needsOwner(num, reason) {
+              await addLabel(num, 'owner');
+              await removeLabel(num, 'fixing');
+              await removeLabel(num, 'rereview');
+              await say(num, `Needs owner: ${reason}\n<!-- needs-gus -->`);
+            }
+
+            const ev = context.eventName;
+            const pr = context.payload.pull_request;
+            const num = pr.number;
+
+            if (ev === 'pull_request') {
+              if (context.payload.action === 'synchronize') {
+                // New commits make any earlier clean review stale.
+                await removeLabel(num, 'clean');
+                if (hasLabel(pr, 'fixing')) {
+                  await removeLabel(num, 'fixing');
+                  await addLabel(num, 'rereview');
+                  await say(num, '@codex review');
+                }
+              }
+              const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: num, per_page: 100 });
+              const paths = [...new Set(files.flatMap((f) => [f.filename, f.previous_filename]).filter(Boolean))];
+              const full = paths.filter(isFull);
+              if (full.length && !hasLabel(pr, 'full')) {
+                await addLabel(num, 'full');
+                await say(num, `Full review required (AGENTS.md): ${full.slice(0, 12).join(', ')}. A separate reviewer session must check the whole affected path before merge.`);
+              }
+              const gov = paths.filter((p) => GOVERNANCE.some((r) => r.test(p)));
+              if (gov.length && !hasLabel(pr, 'owner')) {
+                await needsOwner(num, `this PR changes governance or deployment files (${gov.slice(0, 12).join(', ')}), which need Gus's explicit go-ahead (CLAUDE.md).`);
+              }
+              return;
+            }
+
+            if (ev === 'pull_request_review') {
+              const review = context.payload.review;
+              const login = review.user ? review.user.login : '';
+              if (login !== env.CODEX_LOGIN) {
+                core.info(`Ignoring review by ${login}; set the CODEX_REVIEWER_LOGIN variable if this is Codex.`);
+                return;
+              }
+              const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number: num, per_page: 100 });
+              const round = reviews.filter((r) => r.user && r.user.login === env.CODEX_LOGIN).length;
+              const inline = await github.paginate(github.rest.pulls.listCommentsForReview, {
+                owner, repo, pull_number: num, review_id: review.id, per_page: 100,
+              });
+              const flagged = inline.length > 0 || /\bP[01]\b/.test(review.body || '');
+              const sha = (review.commit_id || '').slice(0, 7);
+              await removeLabel(num, 'rereview');
+
+              if (!flagged) {
+                await removeLabel(num, 'fixing');
+                if (review.commit_id === pr.head.sha) await addLabel(num, 'clean');
+                const fullNote = hasLabel(pr, 'full') ? ' A Full review is still required before merge.' : '';
+                await say(num, `Codex review round ${round} on ${sha}: no P0/P1 findings. This is not approval; merging follows the CLAUDE.md checklist.${fullNote}`);
+                return;
+              }
+              if (round < MAX_ROUNDS && env.AUTO_FIX === 'true') {
+                await addLabel(num, 'fixing');
+                await say(num, `@codex fix the P0 and P1 issues from your latest review. Change only what those findings require, keep every CLAUDE.md hard rule, and run npm run check.\n\nAgent loop: review round ${round} of ${MAX_ROUNDS}.`);
+                return;
+              }
+              await needsOwner(num, `Codex review round ${round} on ${sha} still reports P0/P1 findings and the fix round is used up.`);
+            }
