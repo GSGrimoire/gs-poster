@@ -83,7 +83,7 @@ test("save rules: own photos only, no repeats, limits enforced",()=>{
   assert.match(instagramSaveErrors(d({items:[defaultItem(IMG(1)),defaultItem(IMG(1))]}),ok)[0],/twice/);
   const many=new Set(Array.from({length:11},(_,i)=>IMG(i)));
   assert.match(instagramSaveErrors(d({items:[...many].map(u=>defaultItem(u))}),many)[0],/at most 10/);
-  assert.match(instagramSaveErrors(d({caption:Array.from({length:31},(_,i)=>"#t"+i).join(" ")}),ok)[0],/30 hashtags/);
+  assert.match(instagramSaveErrors(d({caption:Array.from({length:6},(_,i)=>"#t"+i).join(" ")}),ok)[0],/5 hashtags/);
   assert.match(instagramSaveErrors(d({frame:"3:4" as any}),ok)[0],/Choose an Instagram frame/);
   assert.match(instagramSaveErrors(d({items:[{...defaultItem(IMG(1)),zoom:9}]}),ok)[0],/out of range/);
   assert.match(instagramSaveErrors(d({items:[{...defaultItem(IMG(1)),bg:"red" as any}]}),ok)[0],/background/);
@@ -268,4 +268,11 @@ test("the rendered-photo route needs a signed-in editor and an existing photo",a
   assert.equal(missing.status,404); await missing.arrayBuffer();
   const noBinding=await mf.dispatchFetch(ORIGIN+"/instagram/"+p.id+"/0.jpg",{headers:{Cookie:cookie}});
   assert.equal(noBinding.status,503,"without the Images binding nothing is guessed"); await noBinding.arrayBuffer();
+});
+
+test("the editor only warns about a soft Instagram photo above a 1.25 times enlargement",async()=>{
+  const {DRAFT_EDITOR_JS}=await import("../src/draft-editor.ts");
+  assert.match(DRAFT_EDITOR_JS,/const SOFT_ENLARGE = 1\.25;/);
+  assert.equal((DRAFT_EDITOR_JS.match(/enlarge > SOFT_ENLARGE/g)??[]).length,2);
+  assert.doesNotMatch(DRAFT_EDITOR_JS,/enlarge > 1\.05/);
 });

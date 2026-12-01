@@ -14,7 +14,7 @@
  * Meta Content Publishing API, feed images (checked 2 November 2026,
  * developers.facebook.com/docs/instagram-platform/instagram-graph-api/reference/ig-user/media):
  * JPEG, max 8 MB, aspect 4:5 to 1.91:1, width 320 to 1440 px, sRGB,
- * carousel up to 10 items, caption 2,200 characters, 30 hashtags, 20 @ tags.
+ * carousel up to 10 items, caption 2,200 characters, 30 hashtags (GS Poster allows 5), 20 @ tags.
  */
 
 export const INSTAGRAM_FRAMES = ["4:5", "1:1", "1.91:1"] as const;
@@ -23,7 +23,8 @@ export const INSTAGRAM_BACKGROUNDS = { dark: "#141110", black: "#000000", white:
 export type InstagramBackground = keyof typeof INSTAGRAM_BACKGROUNDS;
 export const INSTAGRAM_MAX_ITEMS = 10;
 export const INSTAGRAM_CAPTION_MAX = 2200;
-export const INSTAGRAM_HASHTAG_MAX = 30;
+/** House rule (owner, 1 December 2026): at most 5 hashtags. Meta's own API limit is 30. */
+export const INSTAGRAM_HASHTAG_MAX = 5;
 export const INSTAGRAM_MENTION_MAX = 20;
 export const INSTAGRAM_MAX_ZOOM = 4;
 

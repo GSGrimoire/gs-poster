@@ -69,6 +69,7 @@ In [dash.cloudflare.com](https://dash.cloudflare.com): left sidebar **Compute (W
 | `APPROVE_PIN` | a PIN of 6 or more digits that only you know |
 | `FB_PAGE_ID` | the GS Grimoire Page ID |
 | `FB_PAGE_TOKEN` | a long-lived Page access token (below) |
+| `IG_USER_ID` | optional: the numeric Instagram professional-account ID (section 5b). Until it is set, Instagram stays a manual download |
 | `FB_APP_SECRET` | optional, recommended: your Meta app's secret, if you turn on "Require app secret" |
 | `BSKY_HANDLE` | Bluesky account handle for the account GS Poster should post as |
 | `BSKY_APP_PASSWORD` | a Bluesky **app password**, not your main account password, generated in Bluesky settings |
@@ -79,10 +80,25 @@ In [dash.cloudflare.com](https://dash.cloudflare.com): left sidebar **Compute (W
 
 ### 5. Meta (Facebook)
 In your Meta app (Development mode is fine, since only your own Page is used):
-- Permissions for the poster's token: `pages_manage_posts`, `pages_read_engagement`, `pages_show_list`.
+- Permissions for the poster's token: `pages_manage_posts`, `pages_read_engagement`, `pages_show_list` (plus the Instagram permissions in 5b).
 - Get a long-lived user token, then read `/me/accounts`. The Page token it returns does not expire on a timer. It stops working if you change your Facebook password or lose admin on the Page.
 - Keep the analytics dashboard on a **separate, read-only** token.
 - Recommended: turn on **Require app secret** in the app's advanced settings and add `FB_APP_SECRET` above. A leaked token alone is then useless.
+
+### 5b. Instagram (feed carousels and Reels)
+GS Poster posts to Instagram through the linked Facebook Page. Only a PIN-approved job can publish, and only from the Worker's cron.
+
+1. **Account:** `@gs_grimoire` must be a professional (Creator or Business) account and linked to the Facebook Page (Page settings, Linked accounts, Instagram).
+2. **Meta app permissions:** in the GS Poster Meta app, add the Instagram use case with *API setup with Facebook login* and the permissions `instagram_basic` and `instagram_content_publish`. Development mode is enough for your own account. If the Page sits in a business portfolio, also add `business_management` (and `ads_management` and `ads_read` if Meta asks).
+3. **New Page token:** in Graph API Explorer, generate a user token with the three Facebook permissions above plus the Instagram ones, tick both the Page and the Instagram account in the pop-up, extend the token, then read `me/accounts` and copy the Page's `access_token`. Replace `FB_PAGE_TOKEN` with it. Read `<page id>?fields=instagram_business_account` for the account ID.
+4. **Secret:** add `IG_USER_ID` (the numeric ID, not the username) as a Worker secret. Never paste tokens into chat.
+5. **Check:** run **check_setup**. A good result shows `instagram: ok` with `username: gs_grimoire`.
+
+**What it posts:** one photo, a carousel of up to 10 photos (each cropped or padded to one frame: 4:5, 1:1 or 1.91:1) or one Reel (a vertical MP4, 9:16, H.264 with AAC audio, GS Poster does not transcode). Captions are up to 2,200 characters with **at most 5 hashtags** (house rule; Meta allows 30) and 20 @ tags. Links are not clickable.
+
+**How it is released:** the draft's Instagram card is saved without a PIN. Ticking Instagram, ticking the consent box and approving with the PIN freezes the caption and media into one job. Cron claims one job at a time, builds the media containers, waits for Meta to process them, then publishes once. Meta fetches media through hashed links that last six hours and only work while the job is active. A Reel that is still processing after two hours is stopped without posting.
+
+**Failures:** the final publish call sits behind a one-way barrier. If its result is unclear, GS Poster never resends. Check `@gs_grimoire`, then close the job with the PIN and "I checked Instagram". Retry and cancel also need the PIN. If Meta refuses the first post with an authorization message, clear *Page Publishing Authorization* on the Page and retry.
 
 ### 6. Bluesky setup
 

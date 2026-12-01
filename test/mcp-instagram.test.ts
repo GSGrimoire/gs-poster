@@ -51,7 +51,7 @@ test("only this post's photos, house caption rules, and Instagram limits",async(
     [ig([item("https://evil.example/x.png")]),/not one of this post's photos/],
     [ig([item(IMG(1)),item(IMG(1))]),/twice/],
     [ig([item(IMG(1))],{caption:"Only 5 kr. in the Archive"}),/Instagram caption:/],
-    [ig([item(IMG(1))],{caption:Array.from({length:31},(_,i)=>"#t"+i).join(" ")}),/30 hashtags/],
+    [ig([item(IMG(1))],{caption:Array.from({length:6},(_,i)=>"#t"+i).join(" ")}),/5 hashtags/],
   ];
   for(const [input,re] of cases){
     const r=await handleUpdateDraft(env(),"https://x","Alice",{id:p.id,expected_updated_at:p.updated_at,instagram:input} as any);

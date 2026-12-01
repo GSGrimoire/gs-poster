@@ -163,7 +163,7 @@ const updateDraftSchema = z.object({
         label: z.string().max(120).optional(),
         release: z.string().max(120).optional(),
         instagram: z.object({
-          caption: z.string().max(INSTAGRAM_CAPTION_MAX).describe("Instagram caption, up to 2,200 characters and 30 hashtags. Links are not clickable on Instagram."),
+          caption: z.string().max(INSTAGRAM_CAPTION_MAX).describe("Instagram caption, up to 2,200 characters and 5 hashtags. Links are not clickable on Instagram."),
           frame: z.enum(INSTAGRAM_FRAMES).describe("One frame for the whole carousel: 4:5 portrait (1080x1350), 1:1 square or 1.91:1 landscape."),
           items: z.array(z.object({
             url: z.string().min(1).describe("A photo already on this post (its Facebook, TikTok or Bluesky photos, or this update's new ones)."),

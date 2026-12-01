@@ -8,8 +8,9 @@ import {STUDIO_CAPTION_IDS} from "./platforms.ts";
 import type {Post} from "./db.ts";
 import {tiktokMedia} from "./db.ts";
 /** Instagram app guidance since December 2025; the developer API still lists 30. */
-export const INSTAGRAM_EDITORIAL_HASHTAGS=5;
+export const INSTAGRAM_EDITORIAL_HASHTAGS=INSTAGRAM_HASHTAG_MAX;
 import {mediaLooksPending} from "./validate.ts";
+import {INSTAGRAM_HASHTAG_MAX} from "./instagram.ts";
 
 export type ReviewPlatform="facebook"|"bluesky"|"tiktok"|"instagram";
 export interface EditorialFinding {kind:"warning"|"note";message:string;field?:"media"}

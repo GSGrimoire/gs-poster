@@ -1057,6 +1057,9 @@ export const DRAFT_EDITOR_JS = INSTAGRAM_PLAN_JS + String.raw`
   const igField = document.getElementById("ig-items-field");
   if (igList && igField) {
     const SIZES = { "4:5": [1080, 1350], "1:1": [1080, 1080], "1.91:1": [1080, 566] };
+    // Warn only when a photo is stretched by more than a quarter. A 1024 px wide
+    // image in a 1080 px frame (x1.06) is not visibly soft and must not leave a red line.
+    const SOFT_ENLARGE = 1.25;
     let pool = [], BGS = {};
     try { pool = JSON.parse(igList.dataset.pool || "[]"); BGS = JSON.parse(igList.dataset.bgs || "{}"); } catch {}
     const MAXZ = Number(igList.dataset.maxZoom || 4), MAX = Number(igList.dataset.max || 10);
@@ -1106,8 +1109,8 @@ export const DRAFT_EDITOR_JS = INSTAGRAM_PLAN_JS + String.raw`
       ctx.imageSmoothingQuality = "high";
       ctx.drawImage(im, p.src.x, p.src.y, p.src.w, p.src.h, p.dst.x * k, p.dst.y * k, p.dst.w * k, p.dst.h * k);
       const enlarge = p.dst.w / p.src.w;
-      li.dataset.lowres = enlarge > 1.05 ? "1" : "";
-      warn.textContent = enlarge > 1.05
+      li.dataset.lowres = enlarge > SOFT_ENLARGE ? "1" : "";
+      warn.textContent = enlarge > SOFT_ENLARGE
         ? "Enlarged " + enlarge.toFixed(1) + " times (" + p.src.w + " px of the original fill " + p.dst.w + " px). It may look soft."
         : it.mode === "crop" ? p.src.w + " x " + p.src.h + " px of " + im.naturalWidth + " x " + im.naturalHeight + " kept." : "Whole picture kept.";
       // The small view shows the whole original and the part that is kept.
