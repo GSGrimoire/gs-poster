@@ -17,6 +17,33 @@ export interface NativeMediaImport {
   sha256:string;
   status:"stored";
 }
+const ATTACHMENT_ERRORS = {
+  file_identifier: "ChatGPT did not supply an authorized file identifier. Use secure browser upload.",
+  download_address: "ChatGPT did not supply a valid downloadable file address. Use secure browser upload.",
+  download_origin: "Unsupported ChatGPT file download origin. Use secure browser upload.",
+  download_redirect: "ChatGPT file download redirected; refusing to follow it.",
+  download_unavailable: "ChatGPT file was unavailable. Use secure browser upload.",
+  download_failed: "ChatGPT file download failed. Use secure browser upload.",
+  media_metadata: "ChatGPT file name or type was invalid. Only JPG, PNG, GIF and MP4 files can be imported.",
+  media_type_mismatch: "ChatGPT file type disagrees with its extension.",
+  media_size: "ChatGPT attachment exceeds the allowed media size or has an invalid Content-Length.",
+  media_empty: "ChatGPT attachment contained no file bytes.",
+  media_length: "ChatGPT attachment did not match its declared length.",
+  media_format: "ChatGPT attachment is incomplete or does not match an allowed media format.",
+  upload_reservation_failed: "GS Poster could not reserve private storage for the attachment.",
+} as const;
+
+export type NativeAttachmentFailure = keyof typeof ATTACHMENT_ERRORS;
+
+export class NativeAttachmentError extends Error {
+  readonly code:NativeAttachmentFailure;
+
+  constructor(code:NativeAttachmentFailure) {
+    super(ATTACHMENT_ERRORS[code]);
+    this.code=code;
+  }
+}
+
 /** A post-write failure must preserve a recovery reference for the owner. */
 export class NativeMediaImportError extends Error{
   readonly reference:string;
@@ -34,6 +61,9 @@ const MIME:Record<UploadExt,string>={
 const MIME_EXTENSION:Record<string,string>={
   "image/jpeg":"jpg","image/png":"png","image/gif":"gif","video/mp4":"mp4",
 };
+const IMAGE_LIMIT = 10 * 1024 * 1024;
+const VIDEO_LIMIT = 20_000_000;
+const SIGNATURE_FORMATS = ["png", "jpg", "gif", "mp4"] as const;
 
 /** Reject recognizable truncated containers, not merely magic bytes. A genuine
  * original-file digest is checked separately during live acceptance.
@@ -85,26 +115,31 @@ export function completeMedia(ext:UploadExt, bytes:Uint8Array):boolean{
 }
 
 /** An explicit provider allowlist keeps this tool from becoming a server-side URL fetcher. */
-export function validateChatGPTFile(input:ChatGPTFile):{url:string;filename:string;ext:UploadExt;limit:number}{
+export function validateChatGPTFile(input:ChatGPTFile):{url:string;filename:string|null;ext:UploadExt|null;limit:number}{
   if(!input||typeof input.file_id!=="string"||!/^file[-_][a-z0-9_-]+$/i.test(input.file_id)||
      input.file_id.length>256)
-    throw new Error("ChatGPT did not supply an authorized file identifier. Use secure browser upload.");
+    throw new NativeAttachmentError("file_identifier");
   if(typeof input.download_url!=="string"||input.download_url.length>8192)
-    throw new Error("ChatGPT did not supply a downloadable file. Use secure browser upload.");
+    throw new NativeAttachmentError("download_address");
   let url:URL;
   try{url=new URL(input.download_url);}
-  catch{throw new Error("ChatGPT file download address is invalid.");}
+  catch{throw new NativeAttachmentError("download_address");}
   if(url.protocol!=="https:"||url.hostname!=="files.oaiusercontent.com"||
      url.username||url.password||url.port||url.hash)
-    throw new Error("Unsupported ChatGPT file download origin. Use secure browser upload.");
+    throw new NativeAttachmentError("download_origin");
   if(input.file_name!==undefined&&(typeof input.file_name!=="string"||input.file_name.length>200))
-    throw new Error("ChatGPT file name was invalid.");
-  const filename=input.file_name?.trim()||("attachment."+(MIME_EXTENSION[input.mime_type||""]||"unknown"));
+    throw new NativeAttachmentError("media_metadata");
+  const providedName=input.file_name?.trim();
+  if(!providedName&&input.mime_type===undefined){
+    // Both metadata fields are optional in ChatGPT's fileParams contract.
+    return {url:url.toString(),filename:null,ext:null,limit:VIDEO_LIMIT};
+  }
+  const filename=providedName||("attachment."+(MIME_EXTENSION[input.mime_type||""]||"unknown"));
   const ext=extensionOf(filename);
-  if(!ext)throw new Error("Only JPG, PNG, GIF and MP4 files can be imported.");
+  if(!ext)throw new NativeAttachmentError("media_metadata");
   if(input.mime_type!==undefined&&input.mime_type!==MIME[ext])
-    throw new Error("ChatGPT file type disagrees with its extension.");
-  return {url:url.toString(),filename,ext,limit:ext==="mp4"?20_000_000:10*1024*1024};
+    throw new NativeAttachmentError("media_type_mismatch");
+  return {url:url.toString(),filename,ext,limit:ext==="mp4"?VIDEO_LIMIT:IMAGE_LIMIT};
 }
 
 export async function fetchChatGPTFile(
@@ -117,38 +152,55 @@ export async function fetchChatGPTFile(
       method:"GET",redirect:"manual",
       headers:{"Accept":"application/octet-stream","Cache-Control":"no-store"},
     });
-  }catch{throw new Error("ChatGPT file download failed before an HTTP response. Use secure browser upload.");}
-  if(response.status>=300&&response.status<400)
-    throw new Error("ChatGPT file download redirected; refusing to follow it.");
-  if(response.status!==200)
-    throw new Error("ChatGPT file was unavailable (HTTP "+response.status+"). Use secure browser upload.");
+  }catch{throw new NativeAttachmentError("download_failed");}
+  if(response.status!==200){
+    await response.body?.cancel().catch(()=>{});
+    throw new NativeAttachmentError(response.status>=300&&response.status<400?"download_redirect":"download_unavailable");
+  }
   const declared=response.headers.get("content-length");
-  if(declared!==null&&(!/^\d+$/.test(declared)||Number(declared)>limit))
-    throw new Error("ChatGPT attachment exceeds the allowed media size.");
-  if(!response.body)throw new Error("ChatGPT attachment contained no file bytes.");
+  const length=declared===null?null:Number(declared);
+  if(declared!==null&&(!/^\d+$/.test(declared)||Number(declared)>limit)){
+    await response.body?.cancel().catch(()=>{});
+    throw new NativeAttachmentError("media_size");
+  }
+  if(!response.body)throw new NativeAttachmentError("media_empty");
   const reader=response.body.getReader();
   const parts:Uint8Array[]=[];
+  const prefix=ext===null?new Uint8Array(8):null;
+  let detectedExt=ext;
+  let maxBytes=limit;
   let total=0;
   try{
     while(true){
       const {done,value}=await reader.read();
       if(done)break;
+      if(prefix&&detectedExt===null){
+        prefix.set(value.subarray(0,prefix.length-total),total);
+        if(total+value.byteLength>=prefix.length){
+          detectedExt=SIGNATURE_FORMATS.find(format=>looksLike(format,prefix))??null;
+          if(detectedExt===null)throw new NativeAttachmentError("media_format");
+          if(detectedExt!=="mp4")maxBytes=IMAGE_LIMIT;
+        }
+      }
       total+=value.byteLength;
-      if(total>limit)throw new Error("ChatGPT attachment exceeds the allowed media size.");
+      if(total>maxBytes||(length!==null&&length>maxBytes))throw new NativeAttachmentError("media_size");
       parts.push(value);
     }
-  }catch(e){await reader.cancel().catch(()=>{});throw e;}
-  if(total===0)throw new Error("ChatGPT attachment was empty.");
-  if(declared!==null&&Number(declared)!==total)
-    throw new Error("ChatGPT attachment download ended before its declared length.");
+  }catch(error){
+    await reader.cancel().catch(()=>{});
+    if(error instanceof NativeAttachmentError)throw error;
+    throw new NativeAttachmentError("download_failed");
+  }
+  if(total===0)throw new NativeAttachmentError("media_empty");
+  if(length!==null&&length!==total)throw new NativeAttachmentError("media_length");
+  if(detectedExt===null)throw new NativeAttachmentError("media_format");
   const bytes=new Uint8Array(total);
   let offset=0;
   for(const part of parts){bytes.set(part,offset);offset+=part.byteLength;}
-  if(!completeMedia(ext,bytes))
-    throw new Error("ChatGPT attachment is incomplete or does not match its media format.");
+  if(!completeMedia(detectedExt,bytes))throw new NativeAttachmentError("media_format");
   const digest=await crypto.subtle.digest("SHA-256",bytes.buffer);
   const sha256=Array.from(new Uint8Array(digest),v=>v.toString(16).padStart(2,"0")).join("");
-  return {bytes,filename,sha256};
+  return {bytes,filename:filename??`attachment.${detectedExt}`,sha256};
 }
 
 export async function importChatGPTFile(
@@ -158,7 +210,9 @@ export async function importChatGPTFile(
   if(!login.trim())throw new Error("Authenticated editor identity is required.");
   // Validate the complete original object before creating an upload reservation.
   const {bytes,filename,sha256}=await fetchChatGPTFile(input,request);
-  const grant=await createUpload(env,origin,{filename,actor:login});
+  const grant=await createUpload(env,origin,{filename,actor:login}).catch(()=>{
+    throw new NativeAttachmentError("upload_reservation_failed");
+  });
   // Supply verification to the upload handler BEFORE its database transition
   // to stored. A corruption/missing-object error keeps the record 'uploading',
   // which check_upload, check_uploads and draft ownership checks all reject.

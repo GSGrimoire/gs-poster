@@ -1,7 +1,7 @@
 import {test} from "node:test";
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
-import {fetchChatGPTFile,importChatGPTFile,validateChatGPTFile,completeMedia,NativeMediaImportError,type ChatGPTFile} from "../src/chatgpt-native.ts";
+import {fetchChatGPTFile,importChatGPTFile,validateChatGPTFile,completeMedia,NativeAttachmentError,NativeMediaImportError,type ChatGPTFile} from "../src/chatgpt-native.ts";
 import type {Env} from "../src/env.ts";
 import {uploadStatusForOwner} from "../src/upload.ts";
 import {checkChatUploadBatch} from "../src/chat-media.ts";
@@ -14,6 +14,7 @@ const file:ChatGPTFile={
   file_id:"file-example123",download_url:"https://files.oaiusercontent.com/download/abc?expires=123&signature=secret",
   file_name:"test.png",mime_type:"image/png",
 };
+const fileWithoutMetadata:ChatGPTFile={file_id:file.file_id,download_url:file.download_url};
 const good=(body:Uint8Array=png,headers:Record<string,string>={})=>
   new Response(body,{status:200,headers:{"Content-Length":String(body.byteLength),...headers}});
 
@@ -83,6 +84,8 @@ test("MP4 box boundaries reject truncated videos",async()=>{
   const got=await fetchChatGPTFile(mp4File,(async()=>good(video)) as typeof fetch);
   assert.deepEqual(got.bytes,video);
   assert.equal(got.sha256,createHash("sha256").update(video).digest("hex"));
+  const inferred=await fetchChatGPTFile(fileWithoutMetadata,(async()=>good(video)) as typeof fetch);
+  assert.deepEqual(inferred,{...got,filename:"attachment.mp4"});
 });
 
 test("native download reads and hashes original binary bytes without model base64",async()=>{
@@ -118,6 +121,43 @@ test("native import stores original bytes privately as owner-scoped draft media"
   assert.equal(objects.size,1);
   assert.equal((await uploadStatusForOwner(env.DB,got.reference,"GSGrimoire"))?.status,"stored");
   assert.equal(await uploadStatusForOwner(env.DB,got.reference,"another-editor"),null);
+});
+
+test("native import identifies a PNG across short chunks when both metadata fields are omitted",async()=>{
+  const {env,db}=setup();
+  const body=new ReadableStream<Uint8Array>({
+    start(controller){
+      controller.enqueue(png.subarray(0,3));
+      controller.enqueue(png.subarray(3));
+      controller.close();
+    },
+  });
+  const stored=await importChatGPTFile(env,"https://poster.test","GSGrimoire",fileWithoutMetadata,
+    (async()=>new Response(body,{headers:{"Content-Type":"application/octet-stream"}})) as typeof fetch);
+  assert.equal(stored.filename,"attachment.png");
+  assert.equal(stored.sha256,digest);
+  assert.equal(db.rows[0].status,"stored");
+});
+
+test("native imports without metadata enforce image limits and reject invalid bytes before reserving storage",async()=>{
+  const {env,db,objects}=setup();
+  const run=(response:Response)=>importChatGPTFile(env,"https://poster.test","GSGrimoire",fileWithoutMetadata,
+    (async()=>response) as typeof fetch);
+  let cancelled=false;
+  const body=new ReadableStream<Uint8Array>({
+    start(controller){controller.enqueue(png.subarray(0,8));},
+    cancel(){cancelled=true;},
+  });
+  await assert.rejects(run(new Response(body,{headers:{"Content-Length":String(10*1024*1024+1)}})),
+    (error:unknown)=>error instanceof NativeAttachmentError&&error.code==="media_size");
+  assert.equal(cancelled,true);
+  const oversized=new Uint8Array(10*1024*1024+1);
+  oversized.set(png);
+  await assert.rejects(run(new Response(oversized)),/allowed media size/);
+  await assert.rejects(run(new Response(png.subarray(0,png.length-12))),/incomplete/);
+  await assert.rejects(run(new Response(new Uint8Array(16),{headers:{"Content-Type":"image/png"}})),/incomplete/);
+  assert.equal(db.rows.length,0);
+  assert.equal(objects.size,0);
 });
 
 test("persisted bytes are independently hashed and corruption is reported with a recovery reference",async()=>{
