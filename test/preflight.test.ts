@@ -70,3 +70,50 @@ test("all user-controlled captions and labels in panel are escaped",()=>{
   assert.match(html,/&#60;img/);
   assert.match(html,/&#38;/);
 });
+
+const msgs=(p:Post,id:string)=>selected(p,id).findings.map(f=>f.message).join(" ");
+
+test("a clean caption raises no warnings on any platform",()=>{
+  const p=post({message:"Winter cave maps are in the Archive. #dnd #maps",tiktok_caption:null,
+    release:"Winter cave",images:["x"],tiktok_images:["x"],
+    bluesky:{caption:"Winter cave maps.",images:["x"],video:null},
+    instagram:{...BASE.instagram,caption:"Winter cave maps.",items:["x"]}});
+  for(const r of editorialReview(p))assert.deepEqual(r.findings.filter(f=>f.kind==="warning"),[],r.platform);
+});
+
+test("TikTok hashtag guidance accepts 2 to 4 and warns outside that range",()=>{
+  const tags=(n:number)=>post({tiktok_caption:"Winter cave "+Array.from({length:n},(_,i)=>"#t"+i).join(" ")});
+  for(const n of[2,3,4])assert.doesNotMatch(msgs(tags(n),"tiktok"),/2 to 4 relevant hashtags/,String(n));
+  for(const n of[0,1,5])assert.match(msgs(tags(n),"tiktok"),new RegExp("found "+n+"\\."),String(n));
+});
+
+test("hashtag counting ignores URL fragments and HTML entities",()=>{
+  const p=post({message:"See https://example.com/page#section and &#39; but #real counts."});
+  assert.equal(selected(p,"facebook").hashtagCount,1);
+});
+
+test("TikTok search phrase match is case-insensitive and only checks the opening excerpt",()=>{
+  const hit=post({tiktok_caption:"WINTER CAVE maps #a #b",release:"winter cave"});
+  assert.doesNotMatch(msgs(hit,"tiktok"),/Collection name is absent/);
+  const late=post({tiktok_caption:"x".repeat(200)+" winter cave #a #b",release:"winter cave"});
+  assert.match(msgs(late,"tiktok"),/Collection name is absent/);
+  const none=post({tiktok_caption:"Maps #a #b",release:"  "});
+  assert.match(msgs(none,"tiktok"),/No search phrase is recorded/);
+});
+
+test("prohibited hashtags are matched case-insensitively and not as substrings",()=>{
+  assert.match(msgs(post({message:"Hi #ForYou #TRENDING"}),"facebook"),/#foryou, #trending/);
+  assert.doesNotMatch(msgs(post({message:"Hi #fypical #viralcave"}),"facebook"),/prohibited/);
+});
+
+test("an empty caption is a note, not a warning, and renders a placeholder",()=>{
+  const p=post({message:"",tiktok_enabled:false,bluesky:null,instagram:null});
+  const fb=selected(p,"facebook");
+  assert.ok(fb.findings.some(f=>f.kind==="note"&&/No caption/.test(f.message)));
+  assert.match(renderEditorialReview(p),/\(empty caption\)/);
+});
+
+test("the opening excerpt gets an ellipsis only when the caption is longer",()=>{
+  assert.doesNotMatch(renderEditorialReview(post({message:"a".repeat(160),tiktok_enabled:false,bluesky:null,instagram:null})),/…/);
+  assert.match(renderEditorialReview(post({message:"a".repeat(161),tiktok_enabled:false,bluesky:null,instagram:null})),/…/);
+});
