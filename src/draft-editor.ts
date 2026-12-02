@@ -14,6 +14,7 @@ import { captionLimit, checkTarget, PLATFORM_ORDER, PLATFORMS, platformRulesJson
 import type { TikTokReleasePlan } from "./tiktok-release.ts";
 import type { InstagramPlan } from "./instagram-publish.ts";
 import { parseGitHubUrl } from "./media.ts";
+import { renderGroupSuggestions } from "./group-suggestions.ts";
 import { countHashtags, defaultItem, INSTAGRAM_BACKGROUNDS, INSTAGRAM_CAPTION_MAX, INSTAGRAM_FRAMES, INSTAGRAM_MAX_ITEMS,
   INSTAGRAM_MAX_ZOOM, INSTAGRAM_PLAN_JS, instagramSaveErrors, readInstagramItems,
   type InstagramDraft, type InstagramFrame } from "./instagram.ts";
@@ -645,6 +646,7 @@ export function renderDraftEditor(v: EditorView): string {
   ${v.notice ? `<div class="notice ok" role="status">${esc(v.notice)}</div>` : ""}
   ${p.status === "rejected" && p.note ? `<div class="notice">Your note for the drafting assistant: ${esc(p.note)}</div>` : ""}
   <div class="editor-head"><span class="chip s-${esc(p.status)}">${esc(p.status)}</span><strong>${esc(p.label || "Untitled draft")}</strong>${p.release ? `<span>${esc(p.release)}</span>` : ""}<span>${esc(v.whenText)}</span></div>
+  ${renderGroupSuggestions(p.group_suggestions)}
   <div class="editor-grid">
   <form method="post" action="/post/${id}/save" id="draft-editor">
     <input type="hidden" name="csrf" value="${esc(v.csrf)}">
