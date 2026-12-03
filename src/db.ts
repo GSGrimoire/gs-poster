@@ -31,6 +31,7 @@ export type PostStatus =
   | "cancelled";
 
 import type { InstagramDraft } from "./instagram.ts";
+import { readGroupSuggestions, writeGroupSuggestions, type GroupSuggestions } from "./group-suggestions.ts";
 
 export interface Post {
   id: string;
@@ -72,6 +73,8 @@ export interface Post {
   /** Threads target. Only a PIN approval can queue it (threads-publish.ts). */
   threads?: ThreadsDraft | null;
   threads_paused?: ThreadsDraft | null;
+  /** Notes for Gus: groups and subreddits to share in by hand. Never published. */
+  group_suggestions: GroupSuggestions | null;
 }
 
 /** Which of the post's photos a Threads post carries. Threads has no media of its own. */
@@ -83,10 +86,11 @@ export interface ThreadsDraft {
   media: ThreadsMedia;
 }
 
-export interface Row extends Omit<Post, "images" | "tiktok_images" | "facebook_enabled" | "tiktok_enabled" | "bluesky" | "instagram" | "threads"> {
+export interface Row extends Omit<Post, "images" | "tiktok_images" | "facebook_enabled" | "tiktok_enabled" | "bluesky" | "instagram" | "threads" | "group_suggestions"> {
   th_caption?: string | null;
   th_media?: string | null;
   th_status?: string | null;
+  group_suggestions?: string | null;
   ig_caption?: string | null;
   ig_frame?: string | null;
   ig_items?: string | null;
@@ -174,7 +178,8 @@ export async function ensureSchema(db: D1Database): Promise<void> {
       error TEXT,
       created_by TEXT,
       approved_at TEXT,
-      x_opened_at TEXT
+      x_opened_at TEXT,
+      group_suggestions TEXT
     )`),
     db.prepare(`CREATE INDEX IF NOT EXISTS posts_status ON posts(status, created_at)`),
     db.prepare(`CREATE TABLE IF NOT EXISTS audit (
@@ -237,7 +242,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     catch(error) { if (!/duplicate column name/i.test(String(error))) throw error; }
   }
   const platformColumns=await db.prepare("PRAGMA table_info(posts)").all<{name:string}>();
-  for(const [name,definition] of [["facebook_enabled","INTEGER NOT NULL DEFAULT 1"],["tiktok_enabled","INTEGER NOT NULL DEFAULT 0"],["tiktok_caption","TEXT"],["tiktok_title","TEXT"],["tiktok_images","TEXT"],["tiktok_video","TEXT"],["x_opened_at","TEXT"]]) {
+  for(const [name,definition] of [["facebook_enabled","INTEGER NOT NULL DEFAULT 1"],["tiktok_enabled","INTEGER NOT NULL DEFAULT 0"],["tiktok_caption","TEXT"],["tiktok_title","TEXT"],["tiktok_images","TEXT"],["tiktok_video","TEXT"],["x_opened_at","TEXT"],["group_suggestions","TEXT"]]) {
     if(!platformColumns.results.some(column=>column.name===name)) {
       try {await db.prepare("ALTER TABLE posts ADD COLUMN "+name+" "+definition).run();}
       catch(error){if(!/duplicate column name/i.test(String(error)))throw error;}
@@ -282,6 +287,7 @@ export function fromRow(r: Row): Post {
     instagram_paused: r.ig_status === "disabled" ? instagram : null,
     threads: r.th_status === "disabled" ? null : threads,
     threads_paused: r.th_status === "disabled" ? threads : null,
+    group_suggestions: readGroupSuggestions(r.group_suggestions),
   };
 }
 
@@ -307,6 +313,7 @@ export interface NewPost {
   bluesky?: BlueskyDraft | null;
   facebook_enabled?: boolean;
   tiktok_enabled?: boolean;
+  group_suggestions?: GroupSuggestions | null;
 }
 
 export async function createPost(db: D1Database, p: NewPost): Promise<Post> {
@@ -314,9 +321,9 @@ export async function createPost(db: D1Database, p: NewPost): Promise<Post> {
   const now = new Date().toISOString();
   const id = newId();
   const inserts = [
-    db.prepare(`INSERT INTO posts (id, created_at, updated_at, status, label, release, message, tiktok_caption, tiktok_title, link, images, tiktok_images, tiktok_video, video, facebook_enabled, tiktok_enabled, scheduled_at, created_by)
-       VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(id, now, now, p.label ?? null, p.release ?? null, p.message, p.tiktok_caption ?? null, p.tiktok_title ?? null, p.link ?? null, JSON.stringify(p.images),p.tiktok_images===undefined || p.tiktok_images===null ? null : JSON.stringify(p.tiktok_images),p.tiktok_video??null, p.video ?? null, p.facebook_enabled===false?0:1, p.tiktok_enabled?1:0, p.scheduled_at, p.created_by),
+    db.prepare(`INSERT INTO posts (id, created_at, updated_at, status, label, release, message, tiktok_caption, tiktok_title, link, images, tiktok_images, tiktok_video, video, facebook_enabled, tiktok_enabled, scheduled_at, created_by, group_suggestions)
+       VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(id, now, now, p.label ?? null, p.release ?? null, p.message, p.tiktok_caption ?? null, p.tiktok_title ?? null, p.link ?? null, JSON.stringify(p.images),p.tiktok_images===undefined || p.tiktok_images===null ? null : JSON.stringify(p.tiktok_images),p.tiktok_video??null, p.video ?? null, p.facebook_enabled===false?0:1, p.tiktok_enabled?1:0, p.scheduled_at, p.created_by, writeGroupSuggestions(p.group_suggestions ?? null)),
   ];
   if (p.bluesky) inserts.push(db.prepare(`INSERT INTO bluesky_targets
       (post_id, caption, images, video, patreon, facebook_enabled) VALUES (?, ?, ?, ?, ?, ?)`)
@@ -643,6 +650,8 @@ export interface EditorDraft {
   release: string | null;
   /** Undefined keeps the stored link (the web editor does not edit links). */
   link?: string | null;
+  /** Undefined keeps the stored suggestions (the web editor does not edit them). */
+  group_suggestions?: GroupSuggestions | null;
 }
 
 /**
@@ -665,7 +674,8 @@ export async function saveEditorDraft(
   const statements = [
     db.prepare(`UPDATE posts SET status = 'draft', message = ?, tiktok_caption = ?, tiktok_title = ?, images = ?, tiktok_images = ?,
         video = ?, tiktok_video = ?, facebook_enabled = ?, tiktok_enabled = ?, scheduled_at = ?, label = ?, release = ?,
-        link = CASE WHEN ? = 1 THEN ? ELSE link END, updated_at = ?
+        link = CASE WHEN ? = 1 THEN ? ELSE link END,
+        group_suggestions = CASE WHEN ? = 1 THEN ? ELSE group_suggestions END, updated_at = ?
       WHERE id = ? AND updated_at = ? AND status IN ('draft','rejected') AND approved_at IS NULL
         AND ((scheduled_at IS ? AND ? = 1) OR NOT ${igPending("posts")})
         AND ((scheduled_at IS ? AND ? = 1) OR NOT ${thPending("posts")})`)
@@ -673,7 +683,9 @@ export async function saveEditorDraft(
         next.tiktok_images === null ? null : JSON.stringify(next.tiktok_images),
         next.video, next.tiktok_video, next.facebook_enabled ? 1 : 0, next.tiktok_enabled ? 1 : 0,
         next.scheduled_at, next.label, next.release,
-        next.link === undefined ? 0 : 1, next.link ?? null, version, id, expectedVersion,
+        next.link === undefined ? 0 : 1, next.link ?? null,
+        next.group_suggestions === undefined ? 0 : 1, writeGroupSuggestions(next.group_suggestions ?? null),
+        version, id, expectedVersion,
         // With an approved Instagram job pending, the time and the Instagram
         // switch are frozen here; only the PIN-gated cancel or move changes them.
         next.scheduled_at, next.instagram_enabled ? 1 : 0,

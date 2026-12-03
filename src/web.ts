@@ -55,12 +55,13 @@ import {
   sha256,
   type Session,
 } from "./session.ts";
-import { isSameOrigin } from "./origin.ts";
+import { isSameOrigin, safeNext } from "./origin.ts";
 import { formatLocal, localToUtc, toLocalInput } from "./time.ts";
 import { APPROVE_MIN_LEAD_MS, checkMessage, checkWhen, mediaLooksPending } from "./validate.ts";
 import { decideReleaseTime, earliestValidTime, EDITOR_BUFFER_MS } from "./schedule.ts";
 import { sendTikTokOnApproval, tiktokReleasePlan } from "./tiktok-release.ts";
 import { renderXCard, xAvailable, X_SHARE_JS } from "./x-share.ts";
+import { renderGroupSuggestions } from "./group-suggestions.ts";
 
 const redirect = (location: string, headers?: Headers): Response => {
   const h = headers ?? new Headers();
@@ -68,10 +69,6 @@ const redirect = (location: string, headers?: Headers): Response => {
   h.set("Cache-Control", "no-store");
   return new Response(null, { status: 302, headers: h });
 };
-
-function safeNext(next: string | null): string {
-  return next && next.startsWith("/") && !next.startsWith("//") ? next : "/";
-}
 
 function sameOrigin(req: Request): boolean {
   return isSameOrigin(new URL(req.url).origin, req.headers.get("Origin"), req.headers.get("Sec-Fetch-Site"));
@@ -254,7 +251,8 @@ async function callback(req: Request, env: Env): Promise<Response> {
   const h = new Headers();
   h.append("Set-Cookie", sessionCookie(await makeSession(env, user.login)));
   h.append("Set-Cookie", cookie(LOGIN_STATE_COOKIE, "", 0));
-  return redirect(saved.next, h);
+  // Checked again here: a login started before this check existed may still be in KV.
+  return redirect(safeNext(saved.next), h);
 }
 
 // ---------------------------------------------------------------- connecting Claude (OAuth consent)
@@ -826,6 +824,7 @@ async function postPage(env: Env, session: Session, id: string, state: PageState
     ${p.bluesky?.error ? `<div class="notice err">Bluesky error: ${esc(p.bluesky.error)}</div>` : ""}
     ${fbQueue ? `<div class="notice">Facebook photo upload: ${fbQueue.uploaded}/${fbQueue.total} photos. Status: ${esc(fbQueue.status)}.${fbQueue.error ? " " + esc(fbQueue.error) : ""}</div>` : ""}
     ${p.status === "rejected" && p.note ? `<div class="notice">Your note for the drafting assistant: ${esc(p.note)}</div>` : ""}
+    ${renderGroupSuggestions(p.group_suggestions)}
     <div class="card preview">
       <div class="meta">${statusChip(p, tiktokState)}${p.label ? `<strong>${esc(p.label)}</strong>` : ""}${p.release ? `<span>${esc(p.release)}</span>` : ""}<span>${esc(whenText(env, p, tiktokState))}</span>${p.permalink ? `<a href="${esc(p.permalink)}" rel="noreferrer">view on Facebook</a>` : ""}
         ${p.bluesky?.permalink ? `<a href="${esc(p.bluesky.permalink)}" rel="noreferrer">view on Bluesky</a>` : ""}
