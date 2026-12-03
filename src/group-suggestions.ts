@@ -52,13 +52,17 @@ export function normalizeGroupSuggestions(value: GroupSuggestions | null | undef
   return value.groups.length || value.subreddits.length ? value : null;
 }
 
-/** Stored JSON back to a value. A stored value that fails the schema is an
- * error, not silently dropped: only this module writes the column. */
+/** Ignore malformed optional notes on read so the draft remains accessible. */
 export function readGroupSuggestions(raw: string | null | undefined): GroupSuggestions | null {
-  if (raw == null || raw === "") return null;
-  const parsed = groupSuggestionsSchema.safeParse(JSON.parse(raw));
-  if (!parsed.success) throw new Error("Stored group suggestions are malformed: " + parsed.error.message);
-  return normalizeGroupSuggestions(parsed.data);
+  if (!raw) return null;
+  let value: unknown;
+  try {
+    value = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  const parsed = groupSuggestionsSchema.safeParse(value);
+  return parsed.success ? normalizeGroupSuggestions(parsed.data) : null;
 }
 
 export function writeGroupSuggestions(value: GroupSuggestions | null): string | null {

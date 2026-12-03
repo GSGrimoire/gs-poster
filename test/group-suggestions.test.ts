@@ -5,9 +5,9 @@ import {before,after,test} from "node:test";
 import assert from "node:assert/strict";
 import {readFileSync} from "node:fs";
 import {Miniflare,convertV4MiniflareOptions} from "miniflare";
-import {createPost,ensureSchema,getPost,saveEditorDraft} from "../src/db.ts";
+import {createPost,ensureSchema,getPost,listPosts,saveEditorDraft} from "../src/db.ts";
 import {handleGetPost,handleUpdateDraft} from "../src/mcp.ts";
-import {groupSuggestionsSchema,readGroupSuggestions,renderGroupSuggestions,MAX_GROUP_SUGGESTIONS,MAX_SUBREDDIT_SUGGESTIONS} from "../src/group-suggestions.ts";
+import {groupSuggestionsSchema,renderGroupSuggestions,MAX_GROUP_SUGGESTIONS,MAX_SUBREDDIT_SUGGESTIONS} from "../src/group-suggestions.ts";
 import type {Env} from "../src/env.ts";
 
 const ORIGIN="https://gs-poster.test";
@@ -115,8 +115,22 @@ test("the schema enforces limits, Facebook https links and subreddit names",()=>
   assert.ok(!groupSuggestionsSchema.safeParse({groups:[],extra:1}).success,"unknown keys are refused");
 });
 
-test("a malformed stored value fails loudly instead of disappearing",()=>{
-  assert.throws(()=>readGroupSuggestions(JSON.stringify({groups:[{name:"G"}]})),/malformed/);
+test("malformed suggestions leave drafts readable and can be replaced",async()=>{
+  for (const raw of ["{", JSON.stringify({groups:[{name:"G"}]})]) {
+    const p = await draft();
+    await db.prepare("UPDATE posts SET group_suggestions=? WHERE id=?").bind(raw,p.id).run();
+    const listed = (await listPosts(db)).find(post => post.id === p.id);
+    assert.equal(listed?.group_suggestions,null);
+    assert.equal(listed?.message,MSG);
+    const read = await handleGetPost(envWith(),ORIGIN,"Alice",p.id);
+    assert.equal(body(read).group_suggestions,null);
+
+    const saved = await handleUpdateDraft(envWith(),ORIGIN,"Alice",{
+      id:p.id,group_suggestions:groupSuggestionsSchema.parse(SUGGESTIONS),expected_updated_at:p.updated_at,
+    });
+    assert.equal(saved.isError,undefined,JSON.stringify(body(saved)));
+    assert.deepEqual((await getPost(db,p.id))?.group_suggestions,SUGGESTIONS);
+  }
 });
 
 test("the review card escapes text and only links validated URLs",()=>{
