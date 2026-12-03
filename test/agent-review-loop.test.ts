@@ -26,7 +26,7 @@ function makeWorld(opts: { head?: string; labels?: string[]; files?: string[]; c
   const w = {
     head: opts.head ?? 'a'.repeat(40),
     labels: new Set<string>(opts.labels ?? []),
-    files: opts.files ?? ['src/html.ts'],
+    files: opts.files ?? ['src/favicon.ts'],
     comments: (opts.comments ?? []).map((c, i) =>
       typeof c === 'string'
         ? { id: i + 1, body: c, user: { login: BOT } }
@@ -50,7 +50,13 @@ function makeWorld(opts: { head?: string; labels?: string[]; files?: string[]; c
       listComments: 'listComments',
     },
     pulls: {
-      get: async () => ({ data: { head: { sha: w.head }, labels: [...w.labels].map((name) => ({ name })) } }),
+      get: async () => ({ data: {
+        state: 'open',
+        draft: false,
+        base: { ref: 'main' },
+        head: { sha: w.head, repo: { full_name: 'o/r' } },
+        labels: [...w.labels].map((name) => ({ name })),
+      } }),
       listFiles: 'listFiles',
       listReviews: 'listReviews',
       listCommentsForReview: 'listCommentsForReview',
@@ -105,6 +111,7 @@ const rv = (id: number, commit: string, body: string, inline: string[] = []): Re
 
 const A = 'a'.repeat(40);
 const B = 'b'.repeat(40);
+const C = 'c'.repeat(40);
 const fixRequests = (w: { posted: string[] }) => w.posted.filter((p) => p.includes('@codex fix')).length;
 const escalations = (w: { posted: string[] }) => w.posted.filter((p) => p.includes('Needs owner')).length;
 const fullNotes = (w: { posted: string[] }) => w.posted.filter((p) => p.includes('Full review required')).length;
@@ -133,6 +140,20 @@ test('a P1 in an inline comment asks for one fix', async () => {
   await review(rv(1, A, 'See comments.', ['![P1 Badge] guard is weaker']));
   assert.equal(fixRequests(w), 1);
   assert.ok(w.labels.has('agent:fixing'));
+});
+
+test('a later blocking marker still counts in a mixed-priority submitted review', async () => {
+  const { w, review } = makeWorld({ head: A });
+  await review(rv(1, A, 'P2: documentation\n**<sub><sub>![P1 Badge] broken guard'));
+  assert.equal(fixRequests(w), 1);
+  assert.ok(!w.labels.has('agent:clean'));
+});
+
+test('an incidental badge in prose is not a blocking marker', async () => {
+  const { w, review } = makeWorld({ head: A });
+  await review(rv(1, A, 'P2: document what the ![P1 Badge] label means'));
+  assert.equal(fixRequests(w), 0);
+  assert.ok(w.labels.has('agent:clean'));
 });
 
 test('a duplicate review of the same head does not spend the fix round', async () => {
@@ -165,11 +186,48 @@ test('the second distinct head with P1 escalates; the first fix round is used on
   assert.ok(w.labels.has('needs-gus'));
 });
 
+test('a follow-up with no submitted review has an exact-commit manual completion path', async () => {
+  const { w, pullRequest, deliver, review } = makeWorld({ head: A });
+  await review(rv(1, A, 'P1: old finding'));
+  await pullRequest('synchronize', B);
+  // A reaction-only completion supplies no pull_request_review event.
+  await deliver('synchronize', B);
+  const requests = w.posted.filter((p) => p.startsWith('@codex review'));
+  assert.equal(requests.length, 1);
+  assert.ok(requests[0].includes(B));
+  assert.match(requests[0], /only reacts.*verify the current commit.*by hand/);
+  assert.ok(w.labels.has('agent:awaiting-review'));
+  assert.ok(!w.labels.has('agent:clean'));
+});
+
+test('a later push refreshes a pending review request for the live commit', async () => {
+  const { w, pullRequest, deliver, review } = makeWorld({ head: A });
+  await review(rv(1, A, 'P1: old finding'));
+  await pullRequest('synchronize', B);
+  await pullRequest('synchronize', C);
+  await deliver('synchronize', B);
+  const requests = w.posted.filter((p) => p.startsWith('@codex review'));
+  assert.equal(requests.length, 2);
+  assert.ok(requests[0].includes(B));
+  assert.ok(requests[1].includes(C));
+  assert.ok(w.labels.has('agent:awaiting-review'));
+});
+
 test('a clean review followed by a blocking review on the same head clears agent:clean', async () => {
   const { w, review } = makeWorld({ head: A });
   await review(rv(1, A, 'No issues.'));
   assert.ok(w.labels.has('agent:clean'));
   await review(rv(2, A, 'P1: found one after all'));
+  assert.ok(!w.labels.has('agent:clean'));
+  assert.equal(fixRequests(w), 1);
+});
+
+test('a later non-Codex event reconciles a blocking review whose event never ran', async () => {
+  const { w, review } = makeWorld({ head: A });
+  await review(rv(1, A, 'No issues.'));
+  assert.ok(w.labels.has('agent:clean'));
+  w.reviews.push(rv(2, A, 'P1: current finding'));
+  await review({ ...rv(3, A, 'Human comment.'), user: { login: 'someone' } });
   assert.ok(!w.labels.has('agent:clean'));
   assert.equal(fixRequests(w), 1);
 });
@@ -217,6 +275,50 @@ test('a forged needs-gus-scope marker from another user does not suppress an own
   assert.equal(escalations(w), 1);
 });
 
+test('marker-like filenames do not create review or governance state', async () => {
+  const encoded = encodeURIComponent(JSON.stringify(['AGENTS.md']));
+  const files = [
+    `src/<!-- agent-fix:${A} -->.ts`,
+    `.github/<!-- agent-loop-state:v1:scope:${encoded} -->.yml`,
+  ];
+  const { w, pullRequest, review } = makeWorld({ head: A, files });
+  await pullRequest('opened');
+  assert.ok(w.labels.has('review:full'));
+  assert.equal(escalations(w), 1);
+  assert.ok(w.posted.every((body) => files.every((path) => !body.includes(path))));
+  w.files = [...files, 'AGENTS.md'];
+  await pullRequest('synchronize', B);
+  assert.equal(escalations(w), 2);
+  await review(rv(1, B, 'P1: current finding'));
+  assert.equal(fixRequests(w), 1);
+});
+
+test('an unrelated bot comment does not count as a fix or review receipt', async () => {
+  const comments = [
+    `Other workflow output\n<!-- agent-fix:${A} -->\n<!-- agent-review:1 -->\n\n<!-- agent-loop -->`,
+    `Other workflow output\n<!-- agent-loop-state:v1:fix:${A}:1 -->\n\n<!-- agent-loop -->`,
+  ];
+  const { w, review } = makeWorld({ head: A, comments });
+  await review(rv(1, A, 'P1: current finding'));
+  assert.equal(fixRequests(w), 1);
+});
+
+test('a fix requested by the original workflow still counts against the cap', async () => {
+  const legacy = [
+    '@codex fix the P0 and P1 issues from your latest review. Change only what those findings require, keep every CLAUDE.md hard rule, and run npm run check.',
+    '',
+    'Agent loop: review round 1 of 2.',
+    `<!-- agent-fix:${A} -->`,
+    '<!-- agent-review:1 -->',
+    '',
+    '<!-- agent-loop -->',
+  ].join('\n');
+  const { w, review } = makeWorld({ head: B, comments: [legacy] });
+  await review(rv(2, B, 'P1: current finding'));
+  assert.equal(fixRequests(w), 0);
+  assert.equal(escalations(w), 1);
+});
+
 test('non-Codex reviews are ignored', async () => {
   const { w, review } = makeWorld({ head: A });
   await review({ ...rv(1, A, 'P0: whatever'), user: { login: 'someone' } });
@@ -239,12 +341,20 @@ test('a database migration gets review:full', async () => {
   assert.equal(fullNotes(w), 1);
 });
 
-test('a presentation-only change does not get review:full', async () => {
-  const { w, pullRequest } = makeWorld({ head: A, files: ['src/html.ts', 'src/time.ts'] });
+test('favicon artwork does not get review:full', async () => {
+  const { w, pullRequest } = makeWorld({ head: A, files: ['src/favicon.ts'] });
   await pullRequest('opened');
   assert.ok(!w.labels.has('review:full'));
   assert.equal(fullNotes(w), 0);
 });
+
+for (const path of ['src/html.ts', 'src/validate.ts', 'src/calendar.ts', 'src/time.ts']) {
+  test(`${path} alone still gets a Full review`, async () => {
+    const { w, pullRequest } = makeWorld({ files: [path] });
+    await pullRequest('opened');
+    assert.ok(w.labels.has('review:full'));
+  });
+}
 
 test('governance change escalates once; later pushes to the same files do not ask again', async () => {
   const { w, pullRequest } = makeWorld({ head: A, files: ['.github/workflows/agent-review-loop.yml', 'AGENTS.md'] });
@@ -272,11 +382,23 @@ test('a newly touched governance file is a new scope and escalates again', async
   assert.equal(escalations(w), 2);
 });
 
-test('an escalation posted before scope markers existed still covers its files', async () => {
+test('legacy display text does not establish approval scope', async () => {
   const legacy =
     "Needs owner: this PR changes governance or deployment files (.github/workflows/agent-review-loop.yml, AGENTS.md), which need Gus's explicit go-ahead (CLAUDE.md).\n<!-- needs-gus -->\n\n<!-- agent-loop -->";
   const { w, pullRequest } = makeWorld({ head: B, files: ['.github/workflows/agent-review-loop.yml', 'AGENTS.md', 'test/agent-review-loop.test.ts'], comments: [legacy] });
   await pullRequest('synchronize', B);
-  assert.ok(!w.labels.has('needs-gus'));
+  assert.ok(w.labels.has('needs-gus'));
+  assert.equal(escalations(w), 1);
+});
+
+test('encoded legacy scope is used without treating a comma in a filename as a separator', async () => {
+  const path = '.github/test, AGENTS.md';
+  const scope = encodeURIComponent(JSON.stringify([path]));
+  const legacy = `Needs owner: this PR changes governance or deployment files (${path}), which need Gus's explicit go-ahead (CLAUDE.md).\n<!-- needs-gus -->\n<!-- needs-gus-scope:${scope} -->\n\n<!-- agent-loop -->`;
+  const { w, pullRequest } = makeWorld({ files: [path], comments: [legacy] });
+  await pullRequest('opened');
   assert.equal(escalations(w), 0);
+  w.files = [path, 'AGENTS.md'];
+  await pullRequest('synchronize', B);
+  assert.equal(escalations(w), 1);
 });

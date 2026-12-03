@@ -22,6 +22,7 @@ permissions:
 
 concurrency:
   group: agent-loop-${{ github.event.pull_request.number }}
+  queue: max
   cancel-in-progress: false
 
 jobs:
@@ -29,6 +30,7 @@ jobs:
     # Skip drafts and pull requests from forks (their token is read-only).
     if: >-
       github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.base.ref == 'main' &&
       !github.event.pull_request.draft
     runs-on: ubuntu-latest
     timeout-minutes: 3
@@ -44,6 +46,9 @@ jobs:
             const env = process.env;
             const MAX_ROUNDS = Number(env.MAX_ROUNDS) || 2;
             const MARK = '<!-- agent-loop -->';
+            const FIX_REQUEST = '@codex fix the P0 and P1 issues from your latest review. Change only what those findings require, keep every CLAUDE.md hard rule, and run npm run check.';
+            const SCOPE_REQUEST = 'Needs owner: this PR changes governance or deployment files. Review the Files changed tab for the scope (CLAUDE.md).\n<!-- needs-gus -->';
+            const reviewRequest = (head) => `@codex review\n\nReview requested for commit \`${head}\`. If Codex only reacts or no submitted review arrives, the independent reviewer must verify the current commit and clear the awaiting-review label by hand.`;
 
             const LABELS = {
               fixing: ['agent:fixing', 'fbca04', 'Codex asked to fix its review findings'],
@@ -59,21 +64,13 @@ jobs:
               /^\.github\//, /^CLAUDE\.md$/, /^AGENTS\.md$/, /^wrangler\.jsonc?$/,
               /^scripts\/prepare-deploy\.mjs$/, /(^|\/)\.dev\.vars/, /(^|\/)\.env/,
             ];
-            // Source that is presentation only; every other file in src/ is a Full review.
-            const ROUTINE_SRC = /^src\/(html|favicon|calendar|validate|time)\.ts$/;
-            const isFull = (p) => (p.startsWith('src/') && !ROUTINE_SRC.test(p)) || /(^|\/)migrations?\//.test(p);
+            // Screen every application source change except the standalone favicon artwork.
+            const isFull = (p) => (p.startsWith('src/') && p !== 'src/favicon.ts') || /(^|\/)migrations?\//.test(p);
 
-            // Only a leading severity marker counts: Codex's P0-P3 badge, or a line that starts
-            // with P0-P3. A P1 mentioned in the middle of a P2 comment does not count. Unmarked
-            // and lower-priority comments are left for the author.
-            function severityOf(text) {
-              const found = text.match(/!\[P([0-3]) Badge\]|(?:^|\n)[ \t]*(?:\*\*)?P([0-3])(?:\*\*)?(?=[\s:.-]|$)/);
-              return found ? Number(found[1] ?? found[2]) : null;
-            }
-            const isBlocking = (text) => {
-              const s = severityOf(text || '');
-              return s === 0 || s === 1;
-            };
+            // Look for any blocking marker at the start of a line, including the markup
+            // that wraps Codex's badges. Earlier low-severity items do not hide later findings.
+            const isBlocking = (text) =>
+              /^[ \t]*(?:(?:\*\*|<sub>))*!\[P[01] Badge\]|^[ \t]*(?:\*\*)?P[01](?:\*\*)?(?=[\s:.-]|$)/m.test(text || '');
 
             const hasLabel = (pr, key) => (pr.labels || []).some((l) => l.name === LABELS[key][0]);
 
@@ -98,160 +95,147 @@ jobs:
                 if (e.status !== 404) throw e;
               }
             }
-            async function say(num, text) {
-              await github.rest.issues.createComment({ owner, repo, issue_number: num, body: `${text}\n\n${MARK}` });
-            }
-            // Only comments the workflow posted count as its state. Anyone who can comment on the
-            // PR could otherwise forge markers and suppress a fix round or an owner escalation.
-            const BOT = 'github-actions[bot]';
-            async function listComments(num) {
-              const all = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: num, per_page: 100 });
-              return all.filter((c) => c.user && c.user.login === BOT);
+            async function say(num, text, state) {
+              const record = state ? `\n<!-- agent-loop-state:v1:${state} -->` : '';
+              await github.rest.issues.createComment({ owner, repo, issue_number: num, body: `${text}${record}\n\n${MARK}` });
             }
 
-            // Governance files an owner escalation has already covered on this PR. The scope is
-            // the set of file paths, so later pushes to the same files do not ask Gus again;
-            // a newly touched governance file is a new scope and does.
-            function coveredPaths(comments) {
-              const covered = new Set();
-              for (const c of comments) {
-                const body = c.body || '';
-                for (const m of body.matchAll(/<!-- needs-gus-scope:(\S+) -->/g)) {
-                  try {
-                    for (const p of JSON.parse(decodeURIComponent(m[1]))) covered.add(p);
-                  } catch (e) {
-                    core.warning(`Ignoring unreadable scope marker: ${e}`);
-                  }
+            function decodeScope(encoded) {
+              try {
+                const paths = JSON.parse(decodeURIComponent(encoded));
+                if (Array.isArray(paths) && paths.every((p) => typeof p === 'string' && GOVERNANCE.some((r) => r.test(p)))) {
+                  return paths;
                 }
-                // Escalations posted before scope markers existed named their files in text.
-                const legacy = body.match(/governance or deployment files \(([^)]*)\)/);
-                if (legacy && body.includes('<!-- needs-gus -->')) {
-                  for (const p of legacy[1].split(',')) if (p.trim()) covered.add(p.trim());
-                }
+              } catch {
+                core.warning('Ignoring unreadable agent loop governance scope.');
               }
-              return covered;
+              return [];
             }
 
-            async function needsOwner(num, reason, extra = '') {
+            // Only bot-authored, complete records count. Display text never interpolates filenames.
+            // Recognize the original fix and governance messages to preserve existing PR state.
+            async function readState(num) {
+              const state = { covered: new Set(), fixed: new Set(), capped: new Set(), handled: new Set(), pendingHead: null };
+              const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: num, per_page: 100 });
+              const roundNote = /^Agent loop: review round [1-9]\d* of [1-9]\d*\.$/;
+              for (const { user, body } of comments) {
+                if (user?.login !== 'github-actions[bot]' || !body?.endsWith(`\n\n${MARK}`)) continue;
+                const message = body.slice(0, -MARK.length - 2);
+                const record = message.match(/^(.*?)\n<!-- agent-loop-state:v1:([a-z]+):([^\s<>]+) -->$/s);
+                const scope = record?.[2] === 'scope' && record[1] === SCOPE_REQUEST
+                  ? decodeScope(record[3])
+                  : [];
+                // Legacy display text cannot establish scope. Only decode the structured list.
+                const legacyScope = message.match(/^Needs owner: this PR changes governance or deployment files \([^\r\n]*\), which need Gus's explicit go-ahead \(CLAUDE\.md\)\.\n<!-- needs-gus -->\n<!-- needs-gus-scope:([^\s<>]+) -->$/);
+                if (legacyScope) {
+                  scope.push(...decodeScope(legacyScope[1]));
+                }
+                for (const path of scope) state.covered.add(path);
+                if (record?.[2] === 'pending' && /^[0-9a-f]{40}$/.test(record[3]) && record[1] === reviewRequest(record[3])) {
+                  state.pendingHead = record[3];
+                }
+
+                const [command, blank, roundLine, fixLine, reviewLine, ...rest] = message.split('\n');
+                const legacyFix = fixLine?.match(/^<!-- agent-fix:([0-9a-f]{40}) -->$/);
+                const legacyReview = reviewLine?.match(/^<!-- agent-review:([1-9]\d*) -->$/);
+                if (command === FIX_REQUEST && blank === '' && roundNote.test(roundLine) && legacyFix && legacyReview && !rest.length) {
+                  state.fixed.add(legacyFix[1]);
+                  state.handled.add(legacyReview[1]);
+                }
+
+                const reviewRecord = record?.[3].match(/^([0-9a-f]{40}):([1-9]\d*)$/);
+                if (!reviewRecord) continue;
+                const [, head, reviewId] = reviewRecord;
+                const shortHead = head.slice(0, 7);
+                const [text, kind] = record.slice(1, 3);
+                const fixed = kind === 'fix' && text.startsWith(`${FIX_REQUEST}\n\n`) && roundNote.test(text.slice(FIX_REQUEST.length + 2));
+                const cleanResult = text.match(/^Codex review round [1-9]\d* on ([0-9a-f]{7}): no P0\/P1 findings\. This is not approval; merging follows the CLAUDE\.md checklist\.(?: \d+ lower-priority comment\(s\) are left for the author\.)?(?: A Full review is still required before merge\.)?$/);
+                const capResult = text.match(/^Needs owner: Codex review round [1-9]\d* on ([0-9a-f]{7}) still reports P0\/P1 findings and the fix round is used up\.\n<!-- needs-gus -->$/);
+                const clean = kind === 'clean' && cleanResult?.[1] === shortHead;
+                const capped = kind === 'cap' && capResult?.[1] === shortHead;
+                if (fixed) state.fixed.add(head);
+                if (capped) state.capped.add(head);
+                if (fixed || clean || capped) state.handled.add(reviewId);
+              }
+              return state;
+            }
+
+            async function needsOwner(num, text, state) {
               await addLabel(num, 'owner');
               await removeLabel(num, 'fixing');
               await removeLabel(num, 'rereview');
               // A new question reopens the decision, so an older answer no longer applies.
               await removeLabel(num, 'answered');
-              await say(num, `Needs owner: ${reason}\n<!-- needs-gus -->${extra}`);
+              await say(num, text, state);
             }
 
-            const ev = context.eventName;
-            const pr = context.payload.pull_request;
-            const num = pr.number;
+            const num = context.payload.pull_request.number;
+            const live = (await github.rest.pulls.get({ owner, repo, pull_number: num })).data;
+            if (live.state !== 'open' || live.draft || live.base.ref !== 'main' || live.head.repo?.full_name !== `${owner}/${repo}`) return;
+            const head = live.head.sha;
+            const state = await readState(num);
+            const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: num, per_page: 100 });
+            const paths = [...new Set(files.flatMap((f) => [f.filename, f.previous_filename]).filter(Boolean))];
+            const gov = paths.filter((p) => GOVERNANCE.some((r) => r.test(p)));
+            const needsScopeReview = gov.some((p) => !state.covered.has(p));
+            const alreadyFull = hasLabel(live, 'full');
+            const full = alreadyFull || paths.some(isFull);
+            if (full && !alreadyFull) {
+              await addLabel(num, 'full');
+              await say(num, 'Full review required (AGENTS.md). See the Files changed tab for the scope. A separate reviewer session must check the whole affected path before merge.');
+            }
+            if (needsScopeReview) {
+              await needsOwner(num, SCOPE_REQUEST, `scope:${encodeURIComponent(JSON.stringify(gov))}`);
+            }
 
-            if (ev === 'pull_request') {
-              if (context.payload.action === 'synchronize') {
-                // Push events can arrive late. Act only when the event's head is still the live head,
-                // and only before Codex has reviewed it; after a review, the review event owns the labels.
-                const live = (await github.rest.pulls.get({ owner, repo, pull_number: num })).data;
-                const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number: num, per_page: 100 });
-                const reviewed = reviews.some((r) => r.user && r.user.login === env.CODEX_LOGIN && r.commit_id === live.head.sha && r.state !== 'PENDING');
-                if (live.head.sha !== pr.head.sha) {
-                  core.info(`Ignoring push event for ${pr.head.sha.slice(0, 7)}; the head is now ${live.head.sha.slice(0, 7)}.`);
-                } else if (!reviewed) {
-                  // New commits make any earlier clean review stale.
-                  await removeLabel(num, 'clean');
-                  if (hasLabel(live, 'fixing')) {
-                    await removeLabel(num, 'fixing');
-                    await addLabel(num, 'rereview');
-                    await say(num, '@codex review');
-                  }
+            // Reconcile on either event. A queued or cancelled review event may never run.
+            const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number: num, per_page: 100 });
+            const onHead = reviews.filter((r) => r.user?.login === env.CODEX_LOGIN && r.commit_id === head && ['APPROVED', 'CHANGES_REQUESTED', 'COMMENTED'].includes(r.state));
+            const review = onHead.reduce((latest, r) => (!latest || r.id > latest.id ? r : latest), null);
+
+            if (!review) {
+              await removeLabel(num, 'clean');
+              if (!needsScopeReview && !state.fixed.has(head) && (hasLabel(live, 'fixing') || hasLabel(live, 'rereview'))) {
+                if (state.pendingHead !== head) {
+                  await addLabel(num, 'rereview');
+                  await say(num, reviewRequest(head), `pending:${head}`);
                 }
-              }
-              const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: num, per_page: 100 });
-              const paths = [...new Set(files.flatMap((f) => [f.filename, f.previous_filename]).filter(Boolean))];
-              const full = paths.filter(isFull);
-              if (full.length && !hasLabel(pr, 'full')) {
-                await addLabel(num, 'full');
-                await say(num, `Full review required (AGENTS.md): ${full.slice(0, 12).join(', ')}. A separate reviewer session must check the whole affected path before merge.`);
-              }
-              const gov = paths.filter((p) => GOVERNANCE.some((r) => r.test(p)));
-              if (gov.length) {
-                const covered = coveredPaths(await listComments(num));
-                const fresh = gov.filter((p) => !covered.has(p));
-                if (fresh.length) {
-                  const scope = `\n<!-- needs-gus-scope:${encodeURIComponent(JSON.stringify(gov))} -->`;
-                  await needsOwner(num, `this PR changes governance or deployment files (${gov.slice(0, 12).join(', ')}), which need Gus's explicit go-ahead (CLAUDE.md).`, scope);
-                }
+                if (hasLabel(live, 'fixing')) await removeLabel(num, 'fixing');
               }
               return;
             }
 
-            if (ev === 'pull_request_review') {
-              const review = context.payload.review;
-              const login = review.user ? review.user.login : '';
-              if (login !== env.CODEX_LOGIN) {
-                core.info(`Ignoring review by ${login}; set the CODEX_REVIEWER_LOGIN variable if this is Codex.`);
-                return;
-              }
+            const { fixed, capped, handled } = state;
+            if (handled.has(String(review.id))) return;
+            const recordKey = `${head}:${review.id}`;
+            const sha = head.slice(0, 7);
 
-              // Judge the review against the live PR, not the event snapshot.
-              const live = (await github.rest.pulls.get({ owner, repo, pull_number: num })).data;
-              const head = live.head.sha;
-              const sha = (review.commit_id || '').slice(0, 7);
-              if (review.commit_id !== head) {
-                core.info(`Ignoring stale review ${review.id} of ${sha}; the head is now ${head.slice(0, 7)}.`);
-                return;
-              }
+            const inline = await github.paginate(github.rest.pulls.listCommentsForReview, {
+              owner, repo, pull_number: num, review_id: review.id, per_page: 100,
+            });
+            const flagged = isBlocking(review.body) || inline.some((c) => isBlocking(c.body));
 
-              // Only the newest Codex review of the current head decides. This drops
-              // duplicates and out-of-order events without discarding a later blocking
-              // review that follows a clean one on the same head.
-              const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number: num, per_page: 100 });
-              const onHead = reviews.filter((r) => r.user && r.user.login === env.CODEX_LOGIN && r.commit_id === head && r.state !== 'PENDING');
-              const newest = onHead.reduce((a, b) => (!a || b.id > a.id ? b : a), null);
-              if (!newest || newest.id !== review.id) {
-                core.info(`Ignoring review ${review.id}; a newer Codex review of this head exists.`);
-                return;
-              }
+            // A fix round is one @codex fix request, each tied to the head it was asked for.
+            const round = fixed.size + 1;
 
-              const comments = await listComments(num);
-              const seen = (key) => comments.some((c) => (c.body || '').includes(key));
-              if (seen(`<!-- agent-review:${review.id} -->`)) {
-                core.info(`Review ${review.id} was already handled.`);
-                return;
-              }
-              const handled = `<!-- agent-review:${review.id} -->`;
+            await removeLabel(num, 'rereview');
 
-              const inline = await github.paginate(github.rest.pulls.listCommentsForReview, {
-                owner, repo, pull_number: num, review_id: review.id, per_page: 100,
-              });
-              const flagged = isBlocking(review.body) || inline.some((c) => isBlocking(c.body));
-
-              // A fix round is one @codex fix request, each tied to the head it was asked for.
-              const fixed = new Set();
-              for (const c of comments) for (const m of (c.body || '').matchAll(/<!-- agent-fix:([0-9a-f]{7,40}) -->/g)) fixed.add(m[1]);
-              const round = fixed.size + 1;
-
-              await removeLabel(num, 'rereview');
-
-              if (!flagged) {
-                await removeLabel(num, 'fixing');
-                await addLabel(num, 'clean');
-                const fullNote = hasLabel(live, 'full') ? ' A Full review is still required before merge.' : '';
-                const lowNote = inline.length ? ` ${inline.length} lower-priority comment(s) are left for the author.` : '';
-                await say(num, `Codex review round ${round} on ${sha}: no P0/P1 findings. This is not approval; merging follows the CLAUDE.md checklist.${lowNote}${fullNote}\n${handled}`);
-                return;
-              }
-
-              // A blocking result on the current head overrides any earlier clean one.
-              await removeLabel(num, 'clean');
-
-              if (fixed.has(head)) {
-                core.info(`A fix was already requested for ${sha}; not asking twice.`);
-                return;
-              }
-              if (round < MAX_ROUNDS && env.AUTO_FIX === 'true') {
-                await addLabel(num, 'fixing');
-                await say(num, `@codex fix the P0 and P1 issues from your latest review. Change only what those findings require, keep every CLAUDE.md hard rule, and run npm run check.\n\nAgent loop: review round ${round} of ${MAX_ROUNDS}.\n<!-- agent-fix:${head} -->\n${handled}`);
-                return;
-              }
-              if (seen(`<!-- agent-cap:${head} -->`)) return;
-              await needsOwner(num, `Codex review round ${round} on ${sha} still reports P0/P1 findings and the fix round is used up.`, `\n<!-- agent-cap:${head} -->\n${handled}`);
+            if (!flagged) {
+              await removeLabel(num, 'fixing');
+              await addLabel(num, 'clean');
+              const fullNote = full ? ' A Full review is still required before merge.' : '';
+              const lowNote = inline.length ? ` ${inline.length} lower-priority comment(s) are left for the author.` : '';
+              await say(num, `Codex review round ${round} on ${sha}: no P0/P1 findings. This is not approval; merging follows the CLAUDE.md checklist.${lowNote}${fullNote}`, `clean:${recordKey}`);
+              return;
             }
+
+            // A blocking result on the current head overrides any earlier clean one.
+            await removeLabel(num, 'clean');
+
+            if (fixed.has(head) || capped.has(head) || needsScopeReview) return;
+            if (round < MAX_ROUNDS && env.AUTO_FIX === 'true') {
+              await addLabel(num, 'fixing');
+              await say(num, `${FIX_REQUEST}\n\nAgent loop: review round ${round} of ${MAX_ROUNDS}.`, `fix:${recordKey}`);
+              return;
+            }
+            await needsOwner(num, `Needs owner: Codex review round ${round} on ${sha} still reports P0/P1 findings and the fix round is used up.\n<!-- needs-gus -->`, `cap:${recordKey}`);
