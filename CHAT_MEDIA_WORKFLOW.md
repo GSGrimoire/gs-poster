@@ -6,11 +6,11 @@ The GS Poster remote Model Context Protocol (MCP) connection supports private me
 
 The connector does **not** automatically receive the binary bytes of every image or video attached to a Claude or ChatGPT conversation. Access depends on which file tools the chat application exposes to the assistant. Never assume that seeing the image in a model conversation means the remote MCP server can read the file.
 
-Two workflows are supported:
+Use the workflow that matches the client's file access.
 
 ### A. Direct transfer when the assistant has file-system or code-execution access
 
-1. In Claude Code or another file-capable environment, ask for `request_upload` with the image or video filename.
+1. In Codex, Claude Code or another file-capable environment that can send the source file to GS Poster, ask for `request_upload` with the image or video filename. For multiple files, call `request_uploads` once with filenames in the intended order.
 2. The tool returns a short-lived `upload_url`, one-time `upload://` reference and a suggested `curl -T` command.
 3. Use the environment's file tool to upload the actual bytes, not a text transcript or a rendered description. Example:
 
@@ -18,11 +18,11 @@ Two workflows are supported:
    curl --fail-with-body --silent --show-error --upload-file "/path/to/my-image.png" "<one-time upload_url>"
    ```
 
-4. Call `check_upload` using the private reference. It must return `ready: true` before using the media in a post.
-5. Call `draft_post` with the media reference, chosen platforms, caption and name. TikTok-only drafts use `facebook_enabled: false`, `tiktok_enabled: true`, no Bluesky target. Facebook/Bluesky can also be selected.
+4. Call `check_upload` using the private reference, or `check_uploads` with the ordered batch. Each file must return `ready: true` before you use it in a post.
+5. Use the ready references with `draft_post` or `update_draft`, along with the intended platforms and caption. TikTok-only drafts use `facebook_enabled: false` and `tiktok_enabled: true`.
 6. Return the draft's `review_url` for inspection. **Never automatically publish.** TikTok transfers require a separate editor action on the GS Poster review page.
 
-A failed or ambiguous upload must not be assumed complete. Check the status first and request a fresh link if the original has been consumed. The existing upload limit is 10 MiB for images and 20,000,000 bytes for MP4 video.
+A failed or ambiguous upload requires a status check before retrying. Request a fresh link if the original has expired or been consumed and the file is unready. Direct upload supports images up to 10 MiB and MP4 up to 50,000,000 bytes.
 
 ### B. Browser handoff when the chat client cannot read the attachment bytes
 
@@ -42,7 +42,9 @@ This involves an explicit file selection in your browser, but requires **no GitH
 
 ### C. ChatGPT attachments (native)
 
-In ChatGPT, attach the files and ask for `import_chatgpt_files`. ChatGPT passes the attachments to GS Poster directly; nothing is typed or base64-encoded by the model. Deployed 30 October 2026 (`082cf7b`); live acceptance still outstanding (issue #32). If the tool is missing or refuses a file, use path B.
+In ChatGPT, attach the files and ask for `import_chatgpt_files`. On clients that support file transfer, ChatGPT provides temporary file inputs and GS Poster copies the bytes to private R2. Native import supports images up to 10 MiB and MP4 up to 20,000,000 bytes. Live acceptance is tracked in [issue #32](https://github.com/GSGrimoire/gs-poster/issues/32).
+
+If the import stops, retain completed references and check any recoverable reference before retrying. Report the `stopped_code` and `stopped_at_index` when available. They identify the failure stage and the file's position in the batch. Keep temporary download URLs and file IDs out of reports. If ChatGPT blocks file sharing or the client cannot provide the bytes, use the signed-in flow in path B. Use path A for files created in or explicitly supplied to a coding environment for direct transfer.
 
 ### D. Claude cloud sessions (claude.ai with code tools)
 
