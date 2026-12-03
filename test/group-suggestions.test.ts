@@ -107,8 +107,14 @@ test("the schema enforces limits, Facebook https links and subreddit names",()=>
   assert.ok(groupSuggestionsSchema.safeParse({subreddits:s(MAX_SUBREDDIT_SUGGESTIONS)}).success);
   assert.ok(!groupSuggestionsSchema.safeParse({subreddits:s(MAX_SUBREDDIT_SUGGESTIONS+1)}).success);
   for(const url of ["http://www.facebook.com/groups/x","https://evil.example/groups/x","javascript:alert(1)",
-    "https://www.facebook.com.evil.example/x","https://user:pw@www.facebook.com/groups/x"])
+    "https://www.facebook.com.evil.example/x","https://user:pw@www.facebook.com/groups/x",
+    "https://www.facebook.com/about","https://www.facebook.com:8443/groups/x",
+    "https://www.facebook.com/groups/x/posts/123"])
     assert.ok(!groupSuggestionsSchema.safeParse({groups:[{name:"G",url,angle:"a"}]}).success,url);
+  const group = groupSuggestionsSchema.parse({
+    groups:[{name:"G",url:"https://WWW.FACEBOOK.COM/groups/example/?ref=share#top",angle:"a"}],
+  }).groups[0];
+  assert.equal(group.url,"https://www.facebook.com/groups/example/");
   for(const name of ["DnD","r/","r/a","r/has space","r/../x","r/abcdefghijklmnopqrstuv"])
     assert.ok(!groupSuggestionsSchema.safeParse({subreddits:[{name,angle:"a"}]}).success,name);
   assert.ok(!groupSuggestionsSchema.safeParse({groups:[{name:"G",angle:""}]}).success,"angle is required");

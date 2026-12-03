@@ -23,12 +23,19 @@ const angle = z.string().trim().min(1).max(300)
 export const groupSuggestionsSchema = z.object({
   groups: z.array(z.object({
     name: z.string().trim().min(1).max(120).describe("Facebook Group name as it appears on Facebook."),
-    url: z.string().trim().max(300).refine((u) => {
-      try {
-        const parsed = new URL(u);
-        return parsed.protocol === "https:" && FACEBOOK_HOSTS.has(parsed.hostname) && !parsed.username && !parsed.password;
-      } catch { return false; }
-    }, "Group links must be https://www.facebook.com/... links.").optional()
+    url: z.string().trim().max(300).transform((url, ctx) => {
+      let parsed: URL | undefined;
+      try { parsed = new URL(url); } catch { /* Report the validation error below. */ }
+      if (!parsed || parsed.protocol !== "https:" || !FACEBOOK_HOSTS.has(parsed.hostname)
+        || parsed.username || parsed.password || parsed.port
+        || !/^\/groups\/[a-z0-9][a-z0-9._-]*\/?$/i.test(parsed.pathname)) {
+        ctx.addIssue({ code: "custom", message: "Use the HTTPS home link for a Facebook Group." });
+        return z.NEVER;
+      }
+      parsed.search = "";
+      parsed.hash = "";
+      return parsed.href;
+    }).optional()
       .describe("Optional https://www.facebook.com/groups/... link to the group."),
     angle,
   }).strict()).max(MAX_GROUP_SUGGESTIONS).default([])
