@@ -63,9 +63,17 @@ jobs:
             const ROUTINE_SRC = /^src\/(html|favicon|calendar|validate|time)\.ts$/;
             const isFull = (p) => (p.startsWith('src/') && !ROUTINE_SRC.test(p)) || /(^|\/)migrations?\//.test(p);
 
-            // Only an explicit P0 or P1 marker counts as blocking. Inline comments without
-            // a marker, and P2/P3 comments, are lower-priority feedback for the author.
-            const BLOCKING = /\bP[01]\b/;
+            // Only a leading severity marker counts: Codex's P0-P3 badge, or a line that starts
+            // with P0-P3. A P1 mentioned in the middle of a P2 comment does not count. Unmarked
+            // and lower-priority comments are left for the author.
+            function severityOf(text) {
+              const found = text.match(/!\[P([0-3]) Badge\]|(?:^|\n)[ \t]*(?:\*\*)?P([0-3])(?:\*\*)?(?=[\s:.-]|$)/);
+              return found ? Number(found[1] ?? found[2]) : null;
+            }
+            const isBlocking = (text) => {
+              const s = severityOf(text || '');
+              return s === 0 || s === 1;
+            };
 
             const hasLabel = (pr, key) => (pr.labels || []).some((l) => l.name === LABELS[key][0]);
 
@@ -93,8 +101,12 @@ jobs:
             async function say(num, text) {
               await github.rest.issues.createComment({ owner, repo, issue_number: num, body: `${text}\n\n${MARK}` });
             }
+            // Only comments the workflow posted count as its state. Anyone who can comment on the
+            // PR could otherwise forge markers and suppress a fix round or an owner escalation.
+            const BOT = 'github-actions[bot]';
             async function listComments(num) {
-              return github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: num, per_page: 100 });
+              const all = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: num, per_page: 100 });
+              return all.filter((c) => c.user && c.user.login === BOT);
             }
 
             // Governance files an owner escalation has already covered on this PR. The scope is
@@ -135,12 +147,21 @@ jobs:
 
             if (ev === 'pull_request') {
               if (context.payload.action === 'synchronize') {
-                // New commits make any earlier clean review stale.
-                await removeLabel(num, 'clean');
-                if (hasLabel(pr, 'fixing')) {
-                  await removeLabel(num, 'fixing');
-                  await addLabel(num, 'rereview');
-                  await say(num, '@codex review');
+                // Push events can arrive late. Act only when the event's head is still the live head,
+                // and only before Codex has reviewed it; after a review, the review event owns the labels.
+                const live = (await github.rest.pulls.get({ owner, repo, pull_number: num })).data;
+                const reviews = await github.paginate(github.rest.pulls.listReviews, { owner, repo, pull_number: num, per_page: 100 });
+                const reviewed = reviews.some((r) => r.user && r.user.login === env.CODEX_LOGIN && r.commit_id === live.head.sha && r.state !== 'PENDING');
+                if (live.head.sha !== pr.head.sha) {
+                  core.info(`Ignoring push event for ${pr.head.sha.slice(0, 7)}; the head is now ${live.head.sha.slice(0, 7)}.`);
+                } else if (!reviewed) {
+                  // New commits make any earlier clean review stale.
+                  await removeLabel(num, 'clean');
+                  if (hasLabel(live, 'fixing')) {
+                    await removeLabel(num, 'fixing');
+                    await addLabel(num, 'rereview');
+                    await say(num, '@codex review');
+                  }
                 }
               }
               const files = await github.paginate(github.rest.pulls.listFiles, { owner, repo, pull_number: num, per_page: 100 });
@@ -201,7 +222,7 @@ jobs:
               const inline = await github.paginate(github.rest.pulls.listCommentsForReview, {
                 owner, repo, pull_number: num, review_id: review.id, per_page: 100,
               });
-              const flagged = BLOCKING.test(review.body || '') || inline.some((c) => BLOCKING.test(c.body || ''));
+              const flagged = isBlocking(review.body) || inline.some((c) => isBlocking(c.body));
 
               // A fix round is one @codex fix request, each tied to the head it was asked for.
               const fixed = new Set();
