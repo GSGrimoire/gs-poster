@@ -11,6 +11,12 @@ State **Mini review** or **Full review** before implementation, in the issue or 
 
 The Full review begins with an entry-point inventory, trust/threat model, invariants, state and failure-mode matrix, adversarial tests, and exact pinned commit. Require a separate reviewer session or qualified human before merger or deployment. Keep live ChatGPT attachment-transfer and real original-file hash acceptance distinct from source security approval.
 
+## Plans, tests and recurring findings
+
+- **Plan first for big jobs.** For any change needing a Full review, or spanning several modules, write a short plan in the issue or pull request before writing code: goal, affected paths, risks and intended tests. A session on the other model (Claude plans, ChatGPT/Codex checks, or the reverse) checks the plan before implementation starts.
+- **Every P0/P1 fix needs a regression test** that fails without the fix and passes with it. State in the pull request that both were run. If such a test is not possible, say why and how the fix was checked instead; the reviewer decides whether that is enough.
+- **Turn recurring findings into rules.** When the same kind of review finding appears a second time, propose one short rule for this file in a pull request, linking both findings. Prefer sharpening an existing rule over adding another.
+
 ## Naming same-model sessions
 
 When multiple ChatGPT sessions collaborate on one change, name them **ChatGPT-1 | Implementer** and **ChatGPT-2 | Independent Reviewer**, or assign unique higher numbered names with clear roles. Put these labels in the first pull-request comment, relevant review, and handoff, alongside the actual GitHub account and exact commit. The implementation session must not independently approve its own changes. Two sessions with the same GitHub identity cannot produce a formal approving review of that account's own pull request. Named sessions are traceability labels, not proof of independent human review.
