@@ -12,6 +12,7 @@ import { audit, createPost, deletePost, getPost, listPosts, saveEditorDraft, typ
 import { checkPage, listPagePosts } from "./facebook.ts";
 import { checkBluesky } from "./bluesky.ts";
 import { checkVideoUrl } from "./video.ts";
+import { BLUESKY_VIDEO_TRANSPORT_MAX_BYTES, PRIVATE_VIDEO_MAX_BYTES, megabytes } from "./video-limits.ts";
 import { checkImageUrl, fetchImage } from "./media.ts";
 import { importStagedGitHubBlob, verifyPrivateStagingRepo } from "./github-staging.ts";
 import { importChatGPTFile } from "./chatgpt-native.ts";
@@ -130,6 +131,12 @@ const imageList = z
   );
 
 
+/** Private storage and Bluesky delivery have different limits; assistants must see both. */
+export const BLUESKY_VIDEO_URL_DESCRIPTION =
+  `GitHub MP4 URL or private upload:// MP4 reference. Private storage accepts MP4 files up to ${megabytes(PRIVATE_VIDEO_MAX_BYTES)}, ` +
+  `but GS Poster sends at most ${megabytes(BLUESKY_VIDEO_TRANSPORT_MAX_BYTES)} to Bluesky. A larger video cannot be approved for Bluesky; ` +
+  `choose a smaller video or leave Bluesky out.`;
+
 const blueskySchema = z.object({
   caption: z.string().describe("Bluesky-specific caption, maximum 300 grapheme characters."),
   images: z.array(z.object({
@@ -137,7 +144,7 @@ const blueskySchema = z.object({
     alt: z.string().describe("Human-readable alternative text derived from the image library description, not a filename guess."),
   })).max(4).default([]),
   video: z.object({
-    url: z.string().min(1).describe("GitHub MP4 URL or private upload:// MP4 reference (up to 300 MB)."),
+    url: z.string().min(1).describe(BLUESKY_VIDEO_URL_DESCRIPTION),
     alt: z.string().min(1).describe("Accessibility description for this video."),
   }).nullable().optional(),
   patreon: z.object({

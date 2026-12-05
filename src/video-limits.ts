@@ -10,3 +10,7 @@ export const BUFFERED_VIDEO_MAX_BYTES = 50_000_000;
 export const FACEBOOK_VIDEO_TRANSPORT_MAX_BYTES = 20_000_000;
 /** Retain the existing direct-to-Bluesky transport ceiling while storage grows. */
 export const BLUESKY_VIDEO_TRANSPORT_MAX_BYTES = 50_000_000;
+/** Plain "N MB" text for limits shown to editors and assistants (decimal megabytes). */
+export function megabytes(bytes: number): string {
+  return `${Math.floor(bytes / 1_000_000)} MB`;
+}
