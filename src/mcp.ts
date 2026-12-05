@@ -25,6 +25,7 @@ import { formatLocal, parseWhen } from "./time.ts";
 import { checkMessage, checkWhen, DRAFT_MIN_LEAD_MS, MAX_IMAGES } from "./validate.ts";
 import { createUpload, getUploadUsage, uploadStatusForOwner } from "./upload.ts";
 import {createChatUploadBatch,checkChatUploadBatch,CHAT_BATCH_MAX_FILES,CHAT_BATCH_CHECK_MAX} from "./chat-media.ts";
+import { GROUP_SUGGESTIONS_DESCRIPTION, groupSuggestionsSchema, normalizeGroupSuggestions } from "./group-suggestions.ts";
 
 const STATUSES = ["draft", "rejected", "publishing", "scheduled", "published", "failed", "cancelled"] as const;
 
@@ -83,6 +84,8 @@ function view(env: Env, origin: string, p: Post) {
     facebook_post_id: p.fb_post_id,
     permalink: p.permalink,
     gus_note: p.note,
+    /** Notes for Gus only: never published, not checked against house rules. */
+    group_suggestions: p.group_suggestions,
     error: p.error,
     created_at: p.created_at,
     updated_at: p.updated_at,
@@ -162,6 +165,7 @@ const updateDraftSchema = z.object({
         publish_at: z.string().nullable().optional(),
         label: z.string().max(120).optional(),
         release: z.string().max(120).optional(),
+        group_suggestions: groupSuggestionsSchema.nullable().optional().describe(GROUP_SUGGESTIONS_DESCRIPTION+" Omit to keep the saved suggestions; null removes them."),
         instagram: z.object({
           caption: z.string().max(INSTAGRAM_CAPTION_MAX).describe("Instagram caption, up to 2,200 characters and 30 hashtags. Links are not clickable on Instagram."),
           frame: z.enum(INSTAGRAM_FRAMES).describe("One frame for the whole carousel: 4:5 portrait (1080x1350), 1:1 square or 1.91:1 landscape."),
@@ -183,7 +187,7 @@ const updateDraftSchema = z.object({
 export async function handleUpdateDraft(
   env:Env,origin:string,login:string,input:z.infer<typeof updateDraftSchema>,
 ){
-  const {id, message, tiktok_caption, tiktok_title, images,tiktok_images,tiktok_video,video, link, publish_at, label, release, facebook_enabled, bluesky, instagram, expected_updated_at}=input;
+  const {id, message, tiktok_caption, tiktok_title, images,tiktok_images,tiktok_video,video, link, publish_at, label, release, facebook_enabled, bluesky, instagram, group_suggestions, expected_updated_at}=input;
       if(!isCurrentEditor(env,login))return fail("Editor access is no longer authorized.");
       const cur = await getPost(env.DB, id);
       if (!cur) return fail(`No post with id ${id}.`);
@@ -265,6 +269,7 @@ export async function handleUpdateDraft(
           video: nextVideo, tiktok_video: nextTTVideo,
           facebook_enabled: fbNext, tiktok_enabled: cur.tiktok_enabled === true,
           scheduled_at: nextScheduled, label: nextLabel, release: nextRelease, link: nextLink,
+          group_suggestions: group_suggestions === undefined ? undefined : normalizeGroupSuggestions(group_suggestions),
         }, bsNext, igNext);
       } catch {
         // The commit may or may not have happened (lost response). Read back
@@ -292,6 +297,7 @@ export async function handleUpdateDraft(
       if (saved.message !== nextMessage) mismatch.push("message");
        if (tiktok_title !== undefined && saved.tiktok_title !== tiktok_title) mismatch.push("tiktok_title");
       if (instagram !== undefined && JSON.stringify(saved.instagram) !== JSON.stringify(instagram)) mismatch.push("instagram");
+      if (group_suggestions !== undefined && JSON.stringify(saved.group_suggestions) !== JSON.stringify(normalizeGroupSuggestions(group_suggestions))) mismatch.push("group_suggestions");
       if (mismatch.length) return fail("Saved draft does not match the request. Fetch it with get_post and check before review.", { fields: mismatch, post: view(env, origin, saved) });
       const auditOk = await audit(env.DB, actor(), cur.status === "rejected" ? "revised-rejected" : "edited", id).then(() => true, () => false);
       return ok({
@@ -361,7 +367,7 @@ export function buildServer(env: Env, origin: string): McpServer {
     "import_chatgpt_files",
     {
       title:"Import ChatGPT attachments privately into GS Poster",
-      description:"Transfer up to 35 original user-selected ChatGPT image or MP4 attachments directly into private GS Poster storage, preserving order and returning upload:// references. This uses ChatGPT's fileParams attachment adapter, not text base64 or GitHub staging. Files may not be available on every ChatGPT client. If missing or unsupported, use request_uploads and private browser upload pages. Imports never create or publish a post.",
+      description:"Transfer up to 35 original user-selected ChatGPT image or MP4 attachments directly into private GS Poster storage, preserving order and returning upload:// references. This uses ChatGPT's fileParams attachment adapter, not text base64 or GitHub staging. Files may not be available on every ChatGPT client. If import fails and an unapproved draft already exists, open its review_url and use Add video or Add photos there to upload and attach in one signed-in page. Use request_uploads only if there is no accessible draft editor. Imports never create or publish a post.",
       inputSchema:z.object({
         files:z.array(z.object({
           download_url:z.string().min(1),
@@ -384,7 +390,7 @@ export function buildServer(env: Env, origin: string): McpServer {
       return ok({
         ...result,
         next:result.stopped_reason
-          ?"Retain confirmed upload references and inspect recoverable references using check_upload. Use request_uploads only for unconfirmed missing files; never re-upload a confirmed stored file."
+          ?"Retain confirmed upload references and inspect recoverable references using check_upload. For an existing draft, prefer its signed-in Add photos or Add video browser uploader to attach missing media in one step. Use request_uploads only when that draft editor is unavailable; never re-upload a confirmed stored file."
           :"All references are stored for this editor. Use them in intended order in an unapproved draft. Nothing was published.",
       });
     },
@@ -467,7 +473,7 @@ export function buildServer(env: Env, origin: string): McpServer {
     "request_uploads",
     {
       title:"Prepare multiple private media uploads for a carousel or reel",
-      description:"Request up to 35 private, one-time image or MP4 upload pages in a single call, retaining the order for TikTok carousels. Use the upload_page_url fields to transfer each actual file from a chat or mobile device, or send the bytes directly to upload_url if the assistant has file access. Call check_uploads afterwards. No GitHub staging and no publishing.",
+      description:"Request up to 35 private, one-time image or MP4 upload pages in a single call, retaining the order for TikTok carousels. Use this only when no accessible draft editor exists: an existing unapproved draft already has Add photos and Add video to upload and attach in one signed-in page. Otherwise use upload_page_url for each original file, or transfer bytes directly with upload_url if available. Call check_uploads afterwards. No GitHub staging and no publishing.",
       inputSchema:z.object({
         filenames:z.array(z.string().min(1).max(200)).min(1).max(CHAT_BATCH_MAX_FILES)
           .describe("Ordered list of JPG, JPEG, PNG, GIF, or MP4 filenames. One upload grant per file."),
@@ -541,10 +547,11 @@ export function buildServer(env: Env, origin: string): McpServer {
         publish_at: z.string().optional().describe("When to publish. Copenhagen time (2026-10-16T19:00) or ISO 8601 with offset. 30 minutes to 30 days ahead."),
         label: z.string().max(120).optional().describe('Short name shown to Gus, e.g. "Day 1 creature reveal".'),
         release: z.string().max(120).optional().describe('Which product or release this belongs to, e.g. "Corvane Reckoning".'),
+        group_suggestions: groupSuggestionsSchema.optional().describe(GROUP_SUGGESTIONS_DESCRIPTION),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
-    async ({ message, tiktok_caption, tiktok_title, images = [], tiktok_images,tiktok_video,video, link, publish_at, label, release, facebook_enabled, tiktok_enabled, bluesky }) => {
+    async ({ message, tiktok_caption, tiktok_title, images = [], tiktok_images,tiktok_video,video, link, publish_at, label, release, facebook_enabled, tiktok_enabled, bluesky, group_suggestions }) => {
       const login=currentOwner(env);
       if(!login)return fail("Editor access is no longer authorized.");
       const privateErrors=await checkOwnedDraftMedia(env,login,[
@@ -595,6 +602,7 @@ export function buildServer(env: Env, origin: string): McpServer {
         facebook_enabled,
         tiktok_enabled,
         bluesky: bluesky ?? null,
+        group_suggestions: normalizeGroupSuggestions(group_suggestions),
       });
       await audit(env.DB, actor(), "drafted", p.id, label);
       return ok({ saved: true, note: "Waiting for Gus to approve. Not published.", warnings: [...checks.warnings, ...(bsHouse?.warnings ?? [])], post: view(env, origin, p) });
