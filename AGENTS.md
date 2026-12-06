@@ -16,3 +16,7 @@ The Full review begins with an entry-point inventory, trust/threat model, invari
 When multiple ChatGPT sessions collaborate on one change, name them **ChatGPT-1 | Implementer** and **ChatGPT-2 | Independent Reviewer**, or assign unique higher numbered names with clear roles. Put these labels in the first pull-request comment, relevant review, and handoff, alongside the actual GitHub account and exact commit. The implementation session must not independently approve its own changes. Two sessions with the same GitHub identity cannot produce a formal approving review of that account's own pull request. Named sessions are traceability labels, not proof of independent human review.
 
 Keep the GS Poster approval and publishing protections in [CLAUDE.md](CLAUDE.md) unchanged.
+
+## Naming pull requests and issues
+
+Whenever you write a pull-request or issue number in text a person will read (comments, reviews, pull-request bodies, handoffs, Asana tasks, messages to Gus), write it as `#123 [short name]`, for example `#123 [Worker CPU rebuild]`. Name it at the first mention in each text; later mentions in the same text may use the bare number. Keep the short name to a few words that say what the change does. This does not apply to branch names, commit subjects or code.
