@@ -28,7 +28,7 @@ before(async () => {
 });
 after(async () => { await mf?.dispose(); });
 beforeEach(async () => {
-  for (const t of ["instagram_jobs", "instagram_targets", "bluesky_targets", "posts"]) await db.prepare(`DELETE FROM ${t}`).run();
+  for (const t of ["instagram_jobs", "instagram_targets", "threads_jobs", "threads_targets", "bluesky_targets", "posts"]) await db.prepare(`DELETE FROM ${t}`).run();
 });
 
 async function seed(status: string, opts: { scheduled_at?: string | null } = {}) {
@@ -49,6 +49,18 @@ async function addInstagramJob(id: string, due: string) {
   await db.prepare(`INSERT INTO instagram_jobs (post_id, status, kind, due_at, caption, frame, created_by, updated_at)
     VALUES (?, 'scheduled', 'IMAGE', ?, 'Original IG', '1:1', 'test', ?)`).bind(id, due, WINNER).run();
 }
+const threads = (id: string) => db.prepare("SELECT caption, media, status FROM threads_targets WHERE post_id = ?").bind(id)
+  .first<{ caption: string; media: string; status: string }>();
+async function addThreads(id: string) {
+  await db.prepare("INSERT INTO threads_targets (post_id, caption, media, status) VALUES (?, 'Original Threads', 'none', 'draft')")
+    .bind(id).run();
+}
+async function addThreadsJob(id: string, due: string, status = "scheduled") {
+  await db.prepare(`INSERT INTO threads_jobs (post_id, status, kind, due_at, text, created_by, updated_at, account_id)
+    VALUES (?, ?, 'TEXT', ?, 'Original Threads', 'test', ?, 'acct')`).bind(id, status, due, WINNER).run();
+}
+const jobDue = (table: "instagram_jobs" | "threads_jobs", id: string) =>
+  db.prepare(`SELECT due_at FROM ${table} WHERE post_id = ?`).bind(id).first<{ due_at: string }>().then((r) => r!.due_at);
 function editor(over: Partial<EditorDraft> = {}): EditorDraft {
   return { message: "Edited", tiktok_caption: null, tiktok_title: null, bluesky_enabled: true, instagram_enabled: false,
     images: [], tiktok_images: null, video: null, tiktok_video: null, facebook_enabled: true, tiktok_enabled: false,
@@ -151,4 +163,61 @@ test("editor save: a rejected post saves back to draft, with an absent Instagram
   assert.equal(post.updated_at, version);
   assert.equal((await bluesky(id))!.caption, "Fresh Bluesky");
   assert.equal(await instagram(id), null);
+});
+
+test("calendar move, Threads only: a losing move cannot shift the Threads job, the current move does", async () => {
+  const id = await seed("draft");
+  await addThreadsJob(id, "2030-02-01T10:00:00.000Z");
+  assert.equal(await updateCalendarTime(db, id, "2030-03-01T10:00:00.000Z", STALE, false), false);
+  assert.equal(await jobDue("threads_jobs", id), "2030-02-01T10:00:00.000Z");
+  // No Instagram job exists, so the Instagram statement changes zero rows;
+  // the Threads job must still move with the post.
+  assert.equal(await updateCalendarTime(db, id, "2030-03-01T10:00:00.000Z", WINNER, false), true);
+  assert.equal(await jobDue("threads_jobs", id), "2030-03-01T10:00:00.000Z");
+  assert.equal((await getPost(db, id))!.scheduled_at, "2030-03-01T10:00:00.000Z");
+});
+
+test("calendar move: both waiting jobs move together, and neither moves once Threads has started", async () => {
+  const id = await seed("draft");
+  await addInstagramJob(id, "2030-02-01T10:00:00.000Z");
+  await addThreadsJob(id, "2030-02-01T10:00:00.000Z");
+  assert.equal(await updateCalendarTime(db, id, "2030-03-01T10:00:00.000Z", WINNER, false), true);
+  assert.equal(await jobDue("instagram_jobs", id), "2030-03-01T10:00:00.000Z");
+  assert.equal(await jobDue("threads_jobs", id), "2030-03-01T10:00:00.000Z");
+  const version = (await getPost(db, id))!.updated_at;
+  await db.prepare("UPDATE threads_jobs SET status = 'sending' WHERE post_id = ?").bind(id).run();
+  assert.equal(await updateCalendarTime(db, id, "2030-04-01T10:00:00.000Z", version, false), false);
+  assert.equal(await jobDue("instagram_jobs", id), "2030-03-01T10:00:00.000Z");
+  assert.equal(await jobDue("threads_jobs", id), "2030-03-01T10:00:00.000Z");
+});
+
+test("editor save: a losing save cannot upsert or delete the Threads target", async () => {
+  const id = await seed("draft");
+  await addThreads(id);
+  assert.equal(await saveEditorDraft(db, id, STALE, editor({ threads_enabled: true }), sky("Stale Bluesky"), undefined,
+    { caption: "Stale Threads", media: "none" }), null);
+  assert.equal((await threads(id))!.caption, "Original Threads");
+  assert.equal(await saveEditorDraft(db, id, STALE, editor(), sky("Stale Bluesky"), undefined, null), null);
+  assert.ok(await threads(id), "the Threads target was not deleted");
+});
+
+test("editor save: siblings stay frozen while an approved Threads job is pending", async () => {
+  const id = await seed("draft", { scheduled_at: "2030-02-01T10:00:00.000Z" });
+  await addThreads(id);
+  await addThreadsJob(id, "2030-02-01T10:00:00.000Z");
+  const th = { caption: "Changed Threads", media: "none" as const };
+  // A new time is refused, and so is switching Threads off.
+  const moved = editor({ scheduled_at: "2030-03-01T10:00:00.000Z", threads_enabled: true });
+  assert.equal(await saveEditorDraft(db, id, WINNER, moved, sky("Changed Bluesky"), undefined, th), null);
+  const off = editor({ scheduled_at: "2030-02-01T10:00:00.000Z", threads_enabled: false });
+  assert.equal(await saveEditorDraft(db, id, WINNER, off, sky("Changed Bluesky"), undefined, th), null);
+  assert.equal((await bluesky(id))!.caption, "Original Bluesky");
+  assert.deepEqual(await threads(id), { caption: "Original Threads", media: "none", status: "draft" });
+  // Control: same time and Threads kept on saves every sibling, post last.
+  const kept = editor({ scheduled_at: "2030-02-01T10:00:00.000Z", threads_enabled: true });
+  const version = await saveEditorDraft(db, id, WINNER, kept, sky("Changed Bluesky"), undefined, th);
+  assert.ok(version);
+  assert.equal((await getPost(db, id))!.updated_at, version);
+  assert.equal((await bluesky(id))!.caption, "Changed Bluesky");
+  assert.equal((await threads(id))!.caption, "Changed Threads");
 });
