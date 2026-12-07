@@ -16,3 +16,9 @@ The Full review begins with an entry-point inventory, trust/threat model, invari
 When multiple ChatGPT sessions collaborate on one change, name them **ChatGPT-1 | Implementer** and **ChatGPT-2 | Independent Reviewer**, or assign unique higher numbered names with clear roles. Put these labels in the first pull-request comment, relevant review, and handoff, alongside the actual GitHub account and exact commit. The implementation session must not independently approve its own changes. Two sessions with the same GitHub identity cannot produce a formal approving review of that account's own pull request. Named sessions are traceability labels, not proof of independent human review.
 
 Keep the GS Poster approval and publishing protections in [CLAUDE.md](CLAUDE.md) unchanged.
+
+## Reviewer status and pause
+
+- **Status (set by Gus, 2026-12-07):** ChatGPT reviewer paused until Thursday 2026-12-10. Claude may review under the pause. Merges in this repository are not covered by a written fallback yet; they wait for Gus's go-ahead.
+- **Resume:** the pause ends only when ChatGPT posts a comment whose first line is `<!-- reviewer:resume -->` and says its reviewer is running again, or when Gus edits this section. Other ChatGPT comments, labels, commits and status notes do not end it.
+- A review Claude starts during the pause finishes under the pause, even if it ends midway.
