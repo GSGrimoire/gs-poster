@@ -349,7 +349,10 @@ export async function updateCalendarTime(
   // before (the guard refuses) or after (the job already has the new time).
   const results = await db.batch([
     db.prepare(sql + ` AND NOT EXISTS (SELECT 1 FROM instagram_jobs j WHERE j.post_id = posts.id AND j.status IN ${IG_STARTED})`).bind(...args),
-    db.prepare(`UPDATE instagram_jobs SET due_at = ?, updated_at = ? WHERE post_id = ? AND status = 'scheduled'
+    // changes()=1: only right after this batch's own post update succeeded. A
+    // competing writer can produce the same millisecond version, so the
+    // version check alone is not enough.
+    db.prepare(`UPDATE instagram_jobs SET due_at = ?, updated_at = ? WHERE changes()=1 AND post_id = ? AND status = 'scheduled'
       AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND updated_at = ?)`).bind(when, now, id, id, now),
   ]);
   return (results[0].meta.changes ?? 0) === 1;
@@ -376,7 +379,7 @@ export async function updateCalendarCaptions(
       conditions + conditionForBluesky).bind(...args),
   ];
   if (post.bluesky) {
-    statements.push(db.prepare("UPDATE bluesky_targets SET caption = ? WHERE post_id = ? AND status = ?" +
+    statements.push(db.prepare("UPDATE bluesky_targets SET caption = ? WHERE changes()=1 AND post_id = ? AND status = ?" +
       " AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND updated_at = ?)")
       .bind(blueskyCaption ?? post.bluesky.caption, post.id, targetStatus, post.id, nextVersion));
   }
@@ -409,7 +412,7 @@ export async function reopenCancelledDraft(
       "WHERE id=? AND status='cancelled' AND updated_at=? AND " + safeBluesky + " AND NOT " + igPending("posts"))
       .bind(now,id,expectedVersion),
     db.prepare("UPDATE bluesky_targets SET status='draft', error=NULL, uri=NULL, cid=NULL, " +
-      "card_uri=NULL, permalink=NULL, started_at=NULL WHERE post_id=? " +
+      "card_uri=NULL, permalink=NULL, started_at=NULL WHERE changes()=1 AND post_id=? " +
       "AND status IN ('cancelled','draft') AND uri IS NULL AND cid IS NULL " +
       "AND card_uri IS NULL AND permalink IS NULL " +
       "AND EXISTS (SELECT 1 FROM posts WHERE id=? AND status='draft' AND updated_at=? AND approved_at IS NULL)")
@@ -490,11 +493,11 @@ export async function replacePreparedVideoReference(
     .bind(next,id,expectedVersion,source);
   const update=target==="bluesky"
     ? db.prepare("UPDATE bluesky_targets SET video=json_set(video,'$.url',?) "+
-      "WHERE post_id=? AND status='draft' AND json_array_length(images)=0 "+
+      "WHERE changes()=1 AND post_id=? AND status='draft' AND json_array_length(images)=0 "+
       "AND json_extract(video,'$.url')=? AND EXISTS(SELECT 1 FROM posts WHERE id=? AND updated_at=? AND approved_at IS NULL)")
       .bind(reference,id,source,id,next)
     : db.prepare("UPDATE instagram_targets SET video=? "+
-      "WHERE post_id=? AND status='draft' AND json_array_length(items)=0 "+
+      "WHERE changes()=1 AND post_id=? AND status='draft' AND json_array_length(items)=0 "+
       "AND video=? AND EXISTS(SELECT 1 FROM posts WHERE id=? AND updated_at=? AND approved_at IS NULL)")
       .bind(reference,id,source,id,next);
   const result=await db.batch([post,update]);
@@ -593,7 +596,7 @@ export async function reopenFailedDraft(
            OR b.card_uri IS NOT NULL OR b.permalink IS NOT NULL))`)
       .bind(new Date(nowMs).toISOString(), version, id, base, opts.reconciled ? 1 : 0),
     db.prepare(`UPDATE bluesky_targets SET status = 'draft', error = NULL, started_at = NULL
-      WHERE post_id = ? AND status IN ('failed','cancelled','draft') AND uri IS NULL AND cid IS NULL
+      WHERE changes()=1 AND post_id = ? AND status IN ('failed','cancelled','draft') AND uri IS NULL AND cid IS NULL
         AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND updated_at = ? AND status = 'draft' AND approved_at IS NULL)`)
       .bind(id, id, version),
   ]);
@@ -638,24 +641,29 @@ export async function saveEditorDraft(
   await ensureSchema(db);
   if (!Number.isFinite(Date.parse(expectedVersion))) return null;
   const version = new Date(Math.max(Date.now(), Date.parse(expectedVersion) + 1)).toISOString();
-  const fenced = "EXISTS (SELECT 1 FROM posts WHERE id = ? AND updated_at = ? AND status = 'draft' AND approved_at IS NULL)";
-  const statements = [
-    db.prepare(`UPDATE posts SET status = 'draft', message = ?, tiktok_caption = ?, tiktok_title = ?, images = ?, tiktok_images = ?,
+  // Every sibling write checks the post's ORIGINAL state (the version the
+  // editor loaded and the same editability rules as the post update), and the
+  // post update runs last. A competing writer that lands on the same
+  // millisecond version can no longer let a losing save change a sibling.
+  const editable = `id = ? AND updated_at = ? AND status IN ('draft','rejected') AND approved_at IS NULL
+        AND ((scheduled_at IS ? AND ? = 1) OR NOT ${igPending("posts")})`;
+  // With an approved Instagram job pending, the time and the Instagram
+  // switch are frozen here; only the PIN-gated cancel or move changes them.
+  const fenceArgs = [id, expectedVersion, next.scheduled_at, next.instagram_enabled ? 1 : 0];
+  const fenced = `EXISTS (SELECT 1 FROM posts WHERE ${editable})`;
+  const parent = db.prepare(`UPDATE posts SET status = 'draft', message = ?, tiktok_caption = ?, tiktok_title = ?, images = ?, tiktok_images = ?,
         video = ?, tiktok_video = ?, facebook_enabled = ?, tiktok_enabled = ?, scheduled_at = ?, label = ?, release = ?,
         link = CASE WHEN ? = 1 THEN ? ELSE link END,
         group_suggestions = CASE WHEN ? = 1 THEN ? ELSE group_suggestions END, updated_at = ?
-      WHERE id = ? AND updated_at = ? AND status IN ('draft','rejected') AND approved_at IS NULL
-        AND ((scheduled_at IS ? AND ? = 1) OR NOT ${igPending("posts")})`)
+      WHERE ${editable}`)
       .bind(next.message, next.tiktok_caption, next.tiktok_title ?? null, JSON.stringify(next.images),
         next.tiktok_images === null ? null : JSON.stringify(next.tiktok_images),
         next.video, next.tiktok_video, next.facebook_enabled ? 1 : 0, next.tiktok_enabled ? 1 : 0,
         next.scheduled_at, next.label, next.release,
         next.link === undefined ? 0 : 1, next.link ?? null,
         next.group_suggestions === undefined ? 0 : 1, writeGroupSuggestions(next.group_suggestions ?? null),
-        version, id, expectedVersion,
-        // With an approved Instagram job pending, the time and the Instagram
-        // switch are frozen here; only the PIN-gated cancel or move changes them.
-        next.scheduled_at, next.instagram_enabled ? 1 : 0),
+        version, ...fenceArgs);
+  const statements = [
     bluesky
       ? db.prepare(`INSERT INTO bluesky_targets (post_id, caption, images, video, patreon, facebook_enabled, status)
           SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${fenced}
@@ -664,19 +672,20 @@ export async function saveEditorDraft(
             status = excluded.status, uri = NULL, cid = NULL, card_uri = NULL, permalink = NULL, error = NULL, started_at = NULL`)
         .bind(id, bluesky.caption, JSON.stringify(bluesky.images),
           bluesky.video ? JSON.stringify(bluesky.video) : null,
-          bluesky.patreon ? JSON.stringify(bluesky.patreon) : null, next.facebook_enabled ? 1 : 0, (next.bluesky_enabled ?? !!bluesky) ? "draft" : "disabled", id, version)
-      : db.prepare(`DELETE FROM bluesky_targets WHERE post_id = ? AND ${fenced}`).bind(id, id, version),
+          bluesky.patreon ? JSON.stringify(bluesky.patreon) : null, next.facebook_enabled ? 1 : 0, (next.bluesky_enabled ?? !!bluesky) ? "draft" : "disabled", ...fenceArgs)
+      : db.prepare(`DELETE FROM bluesky_targets WHERE post_id = ? AND ${fenced}`).bind(id, ...fenceArgs),
   ];
   if (instagram) statements.push(db.prepare(`INSERT INTO instagram_targets (post_id, caption, frame, items, video, status)
       SELECT ?, ?, ?, ?, ?, ? WHERE ${fenced}
       ON CONFLICT(post_id) DO UPDATE SET caption = excluded.caption, frame = excluded.frame, items = excluded.items,
         video = excluded.video, status = excluded.status`)
     .bind(id, instagram.caption, instagram.frame, JSON.stringify(instagram.items), instagram.video ?? null,
-      (next.instagram_enabled ?? !!instagram) ? "draft" : "disabled", id, version));
+      (next.instagram_enabled ?? !!instagram) ? "draft" : "disabled", ...fenceArgs));
   else if (instagram === null) statements.push(
-    db.prepare(`DELETE FROM instagram_targets WHERE post_id = ? AND ${fenced}`).bind(id, id, version));
+    db.prepare(`DELETE FROM instagram_targets WHERE post_id = ? AND ${fenced}`).bind(id, ...fenceArgs));
+  statements.push(parent);
   const results = await db.batch(statements);
-  return (results[0].meta.changes ?? 0) === 1 ? version : null;
+  return (results[results.length - 1].meta.changes ?? 0) === 1 ? version : null;
 }
 
 /**

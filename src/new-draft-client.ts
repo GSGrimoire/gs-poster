@@ -385,6 +385,9 @@ export const NEW_DRAFT_JS = String.raw`
     return attached.audit_warning;
   }
 
+  // Kept across retries: an attachment that succeeded without a confirmed
+  // activity log must still be reported after a later failure or success.
+  let auditWarning = "";
   form.addEventListener("submit", async event => {
     // Native submission remains available for text-only posts.
     if (asap.value === "1") time.value = soonestTime();
@@ -399,7 +402,6 @@ export const NEW_DRAFT_JS = String.raw`
     mediaInputs.forEach(el => el.disabled = true);
     updateProgress(k==="images"?images.filter(item=>item.attached).length:Number(videoAttached),
       k==="images"?images.length:1);
-    let auditWarning = "";
     try {
       if (!created) {
         statusText("Creating unapproved draft...");
@@ -427,7 +429,8 @@ export const NEW_DRAFT_JS = String.raw`
         }
       } else if (k === "video" && !videoAttached) {
         statusText("Uploading and attaching video...");
-        auditWarning = await upload(video,"video",$("new-video-alt").value.trim(),destinationFlags(selectedPlatforms()));
+        const warning = await upload(video,"video",$("new-video-alt").value.trim(),destinationFlags(selectedPlatforms()));
+        auditWarning = warning || auditWarning;
         videoAttached = true;
         updateProgress(1,1);
       }
@@ -437,7 +440,8 @@ export const NEW_DRAFT_JS = String.raw`
       } else window.location.assign("/post/" + encodeURIComponent(created.id));
     } catch(error) {
       statusText((error instanceof Error ? error.message : String(error)) +
-        (created ? " Your draft is saved. You can retry or open it to finish uploading." : ""));
+        (created ? " Your draft is saved. You can retry or open it to finish uploading." : "") +
+        (auditWarning ? " An earlier attachment succeeded, but its activity log was not confirmed." : ""));
       recoveryLink();
     } finally {
       busy=false; save.disabled=false;

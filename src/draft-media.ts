@@ -24,6 +24,7 @@ export function draftMediaPanel(post: Post, csrf: string): string {
  data-instagram="${post.instagram && !post.instagram.video ? "1" : "0"}"
  data-facebook-images="${post.images.length}" data-bluesky-images="${post.bluesky?.images.length ?? 0}"
  data-tiktok-images="${tt.images.length}" data-instagram-images="${post.instagram?.items.length ?? 0}">
+  <p id="media-audit-warning" class="hint" role="status" aria-live="polite" hidden></p>
   <details class="adder" id="add-photos"><summary>+ Add photos</summary>
   ${helpTip("Photo upload limits", `JPG, PNG or GIF, up to 10 MB each. Choose destinations per photo. Limits are ${PLATFORMS.bluesky.maxPhotos} for Bluesky, ${PLATFORMS.tiktok.maxPhotos} for TikTok, ${PLATFORMS.facebook.maxPhotos} for Facebook and ${PLATFORMS.instagram.maxPhotos} for Instagram. Bluesky needs a photo description. Private uploads expire after 45 days.`)}
   <div id="media-drop" class="media-drop" tabindex="0" role="button" aria-label="Select or drop images">
@@ -73,6 +74,24 @@ export const DRAFT_MEDIA_JS = `
   // Read the version on every action: the editor's autosave (#61) moves it.
   const post = panel.dataset.post;
   const csrf = panel.dataset.csrf;
+  // An attachment that succeeded without a confirmed activity log stays
+  // reported in this tab, across retries and reloads of this draft. Advisory
+  // only: it is not an audit record and grants nothing.
+  const warningKey = "gs-poster-audit-warning:" + post;
+  const warningLine = document.getElementById("media-audit-warning");
+  let auditWarned = false;
+  try { auditWarned = sessionStorage.getItem(warningKey) === "1"; } catch {}
+  function showAuditWarning() {
+    if (!auditWarned || !warningLine) return;
+    warningLine.textContent = "An earlier attachment to this draft succeeded, but its activity log was not confirmed. Check the attached media before approving.";
+    warningLine.hidden = false;
+  }
+  function rememberAuditWarning() {
+    auditWarned = true;
+    try { sessionStorage.setItem(warningKey, "1"); } catch {}
+    showAuditWarning();
+  }
+  showAuditWarning();
 
   const videoInput = document.getElementById("video-file");
   const videoDrop = document.getElementById("video-drop");
@@ -216,7 +235,7 @@ export const DRAFT_MEDIA_JS = `
           index, expected_updated_at: panel.dataset.version
         });
         panel.dataset.version = result.updated_at;
-        if (result.audit_warning) auditWarnings.push(result.audit_warning);
+        if (result.audit_warning) { auditWarnings.push(result.audit_warning); rememberAuditWarning(); }
         // Keep the owner's approval form and the editor's version fences current.
         document.querySelectorAll('input[name="expected_updated_at"]').forEach(field => {
           field.value = result.updated_at;
@@ -260,6 +279,7 @@ export const DRAFT_MEDIA_JS = `
         statusLine.textContent="Importing and verifying the linked video in private storage...";
         const result=await api("import-video",{target,expected_updated_at:panel.dataset.version});
         panel.dataset.version=result.updated_at;
+        if(result.audit_warning)rememberAuditWarning();
         statusLine.textContent=result.audit_warning||"Video privately prepared. Refreshing the editor...";
         if(!result.audit_warning)location.reload();
       }catch(e){
@@ -290,6 +310,7 @@ export const DRAFT_MEDIA_JS = `
       });
       panel.dataset.version=saved.updated_at;
       if(saved.audit_warning){
+        rememberAuditWarning();
         videoStatus.textContent=saved.audit_warning+" The video is attached. Reload the page to inspect it.";
       }else{
         videoStatus.textContent="Video attached. Refreshing...";
@@ -328,6 +349,7 @@ export const DRAFT_MEDIA_JS = `
         });
         panel.dataset.version = result.updated_at;
         auditWarning = result.audit_warning || auditWarning;
+        if (result.audit_warning) rememberAuditWarning();
         item.result.textContent = "Attached";
         completed++;
       } catch (error) {
