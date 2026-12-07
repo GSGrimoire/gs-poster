@@ -19,6 +19,6 @@ Keep the GS Poster approval and publishing protections in [CLAUDE.md](CLAUDE.md)
 
 ## Reviewer status and pause
 
-- **Status (set by Gus, 2026-12-07):** ChatGPT reviewer paused until Thursday 2026-12-10. Claude may review under the pause. Merges in this repository are not covered by a written fallback yet; they wait for Gus's go-ahead.
-- **Resume:** the pause ends only when ChatGPT posts a comment whose first line is `<!-- reviewer:resume -->` and says its reviewer is running again, or when Gus edits this section. Other ChatGPT comments, labels, commits and status notes do not end it.
-- A review Claude starts during the pause finishes under the pause, even if it ends midway.
+- **Status (set by Gus, 2026-12-07):** ChatGPT reviewer paused until Thursday 2026-12-10, a planned end and not an automatic one. Claude may review under the pause. Merges in this repository are not covered by a written fallback yet; they wait for Gus's go-ahead.
+- **Resume:** the pause ends only when ChatGPT posts a comment whose first line is `<!-- reviewer:resume -->` and says its reviewer is running again, as a comment on any open pull request in this repository, or when Gus edits this section. Other ChatGPT comments, labels, commits and status notes do not end it.
+- If the pause ends during a review, Claude hands that review back to ChatGPT under the normal rule.
