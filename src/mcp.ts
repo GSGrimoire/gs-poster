@@ -8,7 +8,8 @@ import { z } from "zod";
 import type { Env } from "./env.ts";
 import { missingSecrets } from "./env.ts";
 import { checkInstagram, getInstagramJob, instagramFreezeProblem } from "./instagram-publish.ts";
-import { audit, createPost, deletePost, getPost, listPosts, saveEditorDraft, type Post, type PostStatus, type BlueskyDraft } from "./db.ts";
+import { checkThreads, getThreadsJob, threadsFreezeProblem } from "./threads-publish.ts";
+import { audit, createPost, deletePost, getPost, listPosts, saveEditorDraft, type Post, type PostStatus, type BlueskyDraft, THREADS_MEDIA, THREADS_TEXT_MAX } from "./db.ts";
 import { checkPage, listPagePosts } from "./facebook.ts";
 import { checkBluesky } from "./bluesky.ts";
 import { checkVideoUrl } from "./video.ts";
@@ -25,6 +26,7 @@ import { formatLocal, parseWhen } from "./time.ts";
 import { checkMessage, checkWhen, DRAFT_MIN_LEAD_MS, MAX_IMAGES } from "./validate.ts";
 import { createUpload, getUploadUsage, uploadStatusForOwner } from "./upload.ts";
 import {createChatUploadBatch,checkChatUploadBatch,CHAT_BATCH_MAX_FILES,CHAT_BATCH_CHECK_MAX} from "./chat-media.ts";
+import { GROUP_SUGGESTIONS_DESCRIPTION, groupSuggestionsSchema, normalizeGroupSuggestions } from "./group-suggestions.ts";
 
 const STATUSES = ["draft", "rejected", "publishing", "scheduled", "published", "failed", "cancelled"] as const;
 
@@ -74,6 +76,7 @@ function view(env: Env, origin: string, p: Post) {
     bluesky: p.bluesky,
     bluesky_saved_while_disabled: p.bluesky_paused ?? null,
     /** Prepared here; only Gus's PIN approval on the review site can queue it for Instagram. */
+    threads: p.threads ? { ...p.threads, note: "Prepared only by this tool. It reaches Threads only if Gus approves it for Threads with his PIN on the review site." } : null,
     instagram: p.instagram ? { ...p.instagram, note: "Prepared only by this tool. It reaches Instagram only if Gus approves it for Instagram with his PIN on the review site (when Instagram is connected); otherwise he downloads the rendered media." } : null,
     instagram_saved_while_disabled: p.instagram_paused ?? null,
     link: p.link,
@@ -83,6 +86,8 @@ function view(env: Env, origin: string, p: Post) {
     facebook_post_id: p.fb_post_id,
     permalink: p.permalink,
     gus_note: p.note,
+    /** Notes for Gus only: never published, not checked against house rules. */
+    group_suggestions: p.group_suggestions,
     error: p.error,
     created_at: p.created_at,
     updated_at: p.updated_at,
@@ -162,6 +167,7 @@ const updateDraftSchema = z.object({
         publish_at: z.string().nullable().optional(),
         label: z.string().max(120).optional(),
         release: z.string().max(120).optional(),
+        group_suggestions: groupSuggestionsSchema.nullable().optional().describe(GROUP_SUGGESTIONS_DESCRIPTION+" Omit to keep the saved suggestions; null removes them."),
         instagram: z.object({
           caption: z.string().max(INSTAGRAM_CAPTION_MAX).describe("Instagram caption, up to 2,200 characters and 30 hashtags. Links are not clickable on Instagram."),
           frame: z.enum(INSTAGRAM_FRAMES).describe("One frame for the whole carousel: 4:5 portrait (1080x1350), 1:1 square or 1.91:1 landscape."),
@@ -174,6 +180,10 @@ const updateDraftSchema = z.object({
             bg: z.enum(Object.keys(INSTAGRAM_BACKGROUNDS) as [InstagramBackground, ...InstagramBackground[]]).default("dark").describe("Pad background: dark (brand), black, white or parchment (brand)."),
           })).max(INSTAGRAM_MAX_ITEMS),
         }).nullable().optional().describe("Instagram feed carousel, PREPARED ONLY: this tool never sends anything to Instagram; only Gus's PIN approval on the review site can. Omit to leave selection as is; null disables Instagram while retaining its saved editing content."),
+        threads: z.object({
+          caption: z.string().max(THREADS_TEXT_MAX).describe("Threads text, up to 500 characters. One link shows as a preview."),
+          media: z.enum(THREADS_MEDIA).default("none").describe("none for a text post; instagram to reuse the Instagram card's framed photos; facebook to reuse the Facebook photos."),
+        }).nullable().optional().describe("Threads post, PREPARED ONLY: this tool never sends anything to Threads; only Gus's PIN approval on the review site can. Omit to leave it as is; null turns Threads off while keeping its text."),
         expected_updated_at: z.string().optional().describe("The updated_at you last read from get_post, list_posts or a previous save. If the draft has changed since, nothing is saved and you must fetch it again. Strongly recommended; when omitted, the version read at the start of this call is used."),
       });
 
@@ -183,7 +193,7 @@ const updateDraftSchema = z.object({
 export async function handleUpdateDraft(
   env:Env,origin:string,login:string,input:z.infer<typeof updateDraftSchema>,
 ){
-  const {id, message, tiktok_caption, tiktok_title, images,tiktok_images,tiktok_video,video, link, publish_at, label, release, facebook_enabled, bluesky, instagram, expected_updated_at}=input;
+  const {id, message, tiktok_caption, tiktok_title, images,tiktok_images,tiktok_video,video, link, publish_at, label, release, facebook_enabled, bluesky, instagram, threads, group_suggestions, expected_updated_at}=input;
       if(!isCurrentEditor(env,login))return fail("Editor access is no longer authorized.");
       const cur = await getPost(env.DB, id);
       if (!cur) return fail(`No post with id ${id}.`);
@@ -208,7 +218,10 @@ export async function handleUpdateDraft(
       const errors = [...checks.errors, ...("error" in time && time.error ? [time.error] : []), ...bsErrors];
       const instagramOn = instagram === undefined ? !!cur.instagram : instagram !== null;
       const igNext = instagram == null ? (cur.instagram ?? cur.instagram_paused ?? null) : instagram;
-      if (!fbNext && !blueskyOn && !cur.tiktok_enabled && !instagramOn) errors.push("Select at least one of Facebook, Bluesky, TikTok or Instagram.");
+      const threadsOn = threads === undefined ? !!cur.threads : threads !== null;
+      const thNext = threads == null ? (cur.threads ?? cur.threads_paused ?? null) : threads;
+      if (!fbNext && !blueskyOn && !cur.tiktok_enabled && !instagramOn && !threadsOn) errors.push("Select at least one of Facebook, Bluesky, TikTok, Instagram or Threads.");
+      if (threads) errors.push(...checkMessage(threads.caption, { hasImages: threads.media !== "none" }).errors.map((e) => "Threads text: " + e));
       const nextTTImages = tiktok_images === undefined
          ? (tiktok_video ? [] : cur.tiktok_enabled && cur.tiktok_images === null ? [...nextImages] : cur.tiktok_images)
          : tiktok_images === null && cur.tiktok_enabled ? [...nextImages] : tiktok_images;
@@ -249,6 +262,9 @@ export async function handleUpdateDraft(
       const frozen = instagramFreezeProblem(await getInstagramJob(env.DB, id), cur,
         { scheduled_at: time.when?.toISOString() ?? null, instagram_enabled: instagramOn });
       if (frozen) errors.push(frozen);
+      const thFrozen = threadsFreezeProblem(await getThreadsJob(env.DB, id), cur,
+        { scheduled_at: time.when?.toISOString() ?? null, threads_enabled: threadsOn });
+      if (thFrozen) errors.push(thFrozen);
       if (errors.length) return fail("Not saved. Fix these and try again.", { problems: errors, warnings: checks.warnings });
       // One fenced D1 transaction for the post row AND its Bluesky target (#63).
       // facebook_enabled is written to posts, which is what approval reads.
@@ -260,12 +276,13 @@ export async function handleUpdateDraft(
       try {
         version = await saveEditorDraft(env.DB, id, baseVersion, {
           message: nextMessage, tiktok_caption: nextTikTokCaption, tiktok_title: tiktok_title === undefined ? cur.tiktok_title ?? null : tiktok_title,
-          bluesky_enabled: blueskyOn, instagram_enabled: instagramOn,
+          bluesky_enabled: blueskyOn, instagram_enabled: instagramOn, threads_enabled: threadsOn,
           images: nextImages, tiktok_images: nextTTImages,
           video: nextVideo, tiktok_video: nextTTVideo,
           facebook_enabled: fbNext, tiktok_enabled: cur.tiktok_enabled === true,
           scheduled_at: nextScheduled, label: nextLabel, release: nextRelease, link: nextLink,
-        }, bsNext, igNext);
+          group_suggestions: group_suggestions === undefined ? undefined : normalizeGroupSuggestions(group_suggestions),
+        }, bsNext, igNext, thNext);
       } catch {
         // The commit may or may not have happened (lost response). Read back
         // rather than guess, and never retry blindly.
@@ -292,6 +309,8 @@ export async function handleUpdateDraft(
       if (saved.message !== nextMessage) mismatch.push("message");
        if (tiktok_title !== undefined && saved.tiktok_title !== tiktok_title) mismatch.push("tiktok_title");
       if (instagram !== undefined && JSON.stringify(saved.instagram) !== JSON.stringify(instagram)) mismatch.push("instagram");
+      if (threads !== undefined && JSON.stringify(saved.threads ?? null) !== JSON.stringify(threads)) mismatch.push("threads");
+      if (group_suggestions !== undefined && JSON.stringify(saved.group_suggestions) !== JSON.stringify(normalizeGroupSuggestions(group_suggestions))) mismatch.push("group_suggestions");
       if (mismatch.length) return fail("Saved draft does not match the request. Fetch it with get_post and check before review.", { fields: mismatch, post: view(env, origin, saved) });
       const auditOk = await audit(env.DB, actor(), cur.status === "rejected" ? "revised-rejected" : "edited", id).then(() => true, () => false);
       return ok({
@@ -312,6 +331,8 @@ export async function handleDeleteDraft(env:Env,login:string,id:string){
     // An approved Instagram job keeps its post; only Gus can cancel it, with his PIN.
     const job=await getInstagramJob(env.DB,id).catch(()=>null);
     if(job&&job.status!=="cancelled")return fail("Not deleted: Gus approved this post for Instagram. Only he can stop that, with his PIN, in the Instagram card on the review site.");
+    const th=await getThreadsJob(env.DB,id).catch(()=>null);
+    if(th&&th.status!=="cancelled")return fail("Not deleted: Gus approved this post for Threads. Only he can stop that, with his PIN, in the Threads card on the review site.");
     return fail("Not deleted: no draft or rejected post with that id.");
   }
   await audit(env.DB,actor(),"deleted",id);
@@ -361,7 +382,7 @@ export function buildServer(env: Env, origin: string): McpServer {
     "import_chatgpt_files",
     {
       title:"Import ChatGPT attachments privately into GS Poster",
-      description:"Transfer up to 35 original user-selected ChatGPT image or MP4 attachments directly into private GS Poster storage, preserving order and returning upload:// references. This uses ChatGPT's fileParams attachment adapter, not text base64 or GitHub staging. Files may not be available on every ChatGPT client. If missing or unsupported, use request_uploads and private browser upload pages. Imports never create or publish a post.",
+      description:"Transfer up to 35 original user-selected ChatGPT image or MP4 attachments directly into private GS Poster storage, preserving order and returning upload:// references. This uses ChatGPT's fileParams attachment adapter, not text base64 or GitHub staging. Files may not be available on every ChatGPT client. If import fails and an unapproved draft already exists, open its review_url and use Add video or Add photos there to upload and attach in one signed-in page. Use request_uploads only if there is no accessible draft editor. Imports never create or publish a post.",
       inputSchema:z.object({
         files:z.array(z.object({
           download_url:z.string().min(1),
@@ -384,7 +405,7 @@ export function buildServer(env: Env, origin: string): McpServer {
       return ok({
         ...result,
         next:result.stopped_reason
-          ?"Retain confirmed upload references and inspect recoverable references using check_upload. Use request_uploads only for unconfirmed missing files; never re-upload a confirmed stored file."
+          ?"Retain confirmed upload references and inspect recoverable references using check_upload. For an existing draft, prefer its signed-in Add photos or Add video browser uploader to attach missing media in one step. Use request_uploads only when that draft editor is unavailable; never re-upload a confirmed stored file."
           :"All references are stored for this editor. Use them in intended order in an unapproved draft. Nothing was published.",
       });
     },
@@ -467,7 +488,7 @@ export function buildServer(env: Env, origin: string): McpServer {
     "request_uploads",
     {
       title:"Prepare multiple private media uploads for a carousel or reel",
-      description:"Request up to 35 private, one-time image or MP4 upload pages in a single call, retaining the order for TikTok carousels. Use the upload_page_url fields to transfer each actual file from a chat or mobile device, or send the bytes directly to upload_url if the assistant has file access. Call check_uploads afterwards. No GitHub staging and no publishing.",
+      description:"Request up to 35 private, one-time image or MP4 upload pages in a single call, retaining the order for TikTok carousels. Use this only when no accessible draft editor exists: an existing unapproved draft already has Add photos and Add video to upload and attach in one signed-in page. Otherwise use upload_page_url for each original file, or transfer bytes directly with upload_url if available. Call check_uploads afterwards. No GitHub staging and no publishing.",
       inputSchema:z.object({
         filenames:z.array(z.string().min(1).max(200)).min(1).max(CHAT_BATCH_MAX_FILES)
           .describe("Ordered list of JPG, JPEG, PNG, GIF, or MP4 filenames. One upload grant per file."),
@@ -541,10 +562,11 @@ export function buildServer(env: Env, origin: string): McpServer {
         publish_at: z.string().optional().describe("When to publish. Copenhagen time (2026-10-16T19:00) or ISO 8601 with offset. 30 minutes to 30 days ahead."),
         label: z.string().max(120).optional().describe('Short name shown to Gus, e.g. "Day 1 creature reveal".'),
         release: z.string().max(120).optional().describe('Which product or release this belongs to, e.g. "Corvane Reckoning".'),
+        group_suggestions: groupSuggestionsSchema.optional().describe(GROUP_SUGGESTIONS_DESCRIPTION),
       }),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     },
-    async ({ message, tiktok_caption, tiktok_title, images = [], tiktok_images,tiktok_video,video, link, publish_at, label, release, facebook_enabled, tiktok_enabled, bluesky }) => {
+    async ({ message, tiktok_caption, tiktok_title, images = [], tiktok_images,tiktok_video,video, link, publish_at, label, release, facebook_enabled, tiktok_enabled, bluesky, group_suggestions }) => {
       const login=currentOwner(env);
       if(!login)return fail("Editor access is no longer authorized.");
       const privateErrors=await checkOwnedDraftMedia(env,login,[
@@ -595,6 +617,7 @@ export function buildServer(env: Env, origin: string): McpServer {
         facebook_enabled,
         tiktok_enabled,
         bluesky: bluesky ?? null,
+        group_suggestions: normalizeGroupSuggestions(group_suggestions),
       });
       await audit(env.DB, actor(), "drafted", p.id, label);
       return ok({ saved: true, note: "Waiting for Gus to approve. Not published.", warnings: [...checks.warnings, ...(bsHouse?.warnings ?? [])], post: view(env, origin, p) });
@@ -685,7 +708,7 @@ export function buildServer(env: Env, origin: string): McpServer {
     "check_setup",
     {
       title: "Check the connection",
-      description: "Report which settings are missing, whether the Facebook Page token works and whether the linked Instagram account is reachable. Use it first, or when something fails.",
+      description: "Report which settings are missing, whether the Facebook Page token works and whether the linked Instagram and Threads accounts are reachable. Use it first, or when something fails.",
       inputSchema: z.object({}),
       annotations: { readOnlyHint: true, openWorldHint: true },
     },
@@ -731,6 +754,7 @@ export function buildServer(env: Env, origin: string): McpServer {
         timezone: env.TIMEZONE,
         facebook,
         instagram: await checkInstagram(env),
+        threads: await checkThreads(env),
       });
     },
   );
