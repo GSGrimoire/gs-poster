@@ -6,7 +6,7 @@ The GS Poster remote Model Context Protocol (MCP) connection supports private me
 
 The connector does **not** automatically receive the binary bytes of every image or video attached to a Claude or ChatGPT conversation. Access depends on which file tools the chat application exposes to the assistant. Never assume that seeing the image in a model conversation means the remote MCP server can read the file.
 
-Use the workflow that matches the client's file access.
+Two workflows are supported:
 
 ### A. Direct transfer when the assistant has file-system or code-execution access
 
@@ -22,7 +22,7 @@ Use the workflow that matches the client's file access.
 5. Use the ready references with `draft_post` or `update_draft`, along with the intended platforms and caption. TikTok-only drafts use `facebook_enabled: false` and `tiktok_enabled: true`.
 6. Return the draft's `review_url` for inspection. **Never automatically publish.** TikTok transfers require a separate editor action on the GS Poster review page.
 
-A failed or ambiguous upload requires a status check before retrying. Request a fresh link if the original has expired or been consumed and the file is unready. Direct upload supports images up to 10 MiB and MP4 up to 50,000,000 bytes.
+A failed or ambiguous upload must not be assumed complete. Check the status first and request a fresh link if the original has been consumed. The existing upload limit is 10 MiB for images and 20,000,000 bytes for MP4 video.
 
 ### B. Browser handoff when the chat client cannot read the attachment bytes
 
