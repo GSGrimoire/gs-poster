@@ -12,8 +12,8 @@ The point of this repo is that Claude drafts and Gus approves. Keep it that way.
 - The two recovery steps that send nothing, "Mark as failed" (`reconcile-stuck`) and "Move back to drafts" (`redraft`), need sign-in, same-origin, CSRF, the "I checked Facebook" confirmation and the version fence, but no PIN (Gus's decision, 1 November 2026). The result is an unapproved draft that needs a fresh PIN approval.
 - TikTok account administration (`POST /tiktok/connect`, `/tiktok/disconnect` and `/tiktok/verify`) requires the account owner's signed-in allowlisted session, same-origin and per-session CSRF checks, and the configured approval PIN with the shared five-failure/one-hour lockout (owner decision, 3 November 2026, issue #73). The TikTok OAuth callback has no interactive PIN; it can only complete short-lived, one-use, same-session state created after a correct PIN, and refuses when the approval PIN is missing or locked. Do not weaken these controls.
 - Never read, print, log or ask for secret values (Facebook token, PIN, OAuth client secret, Cloudflare token). Never commit `.dev.vars`.
-- Never push to `main`. Work on a branch and open a pull request. ChatGPT reviews and merges (Gus does not review code, same as gs-scribe). Merging to `main` deploys.
-- Never merge your own pull request, approve a deployment, or change `.github/workflows/deploy.yml` so that pushes to other branches deploy.
+- Never push to `main`. Work on a branch and open a pull request. Gus does not review code or click Merge. Merging to `main` deploys. Who may merge, and the self-merge rule, are central: see the Merging section of `AGENTS.md` in GSGrimoire/gs-orchestrator.
+- Never approve a deployment or change `.github/workflows/deploy.yml` so that pushes to other branches deploy.
 - Changes to anything above need Gus's explicit go-ahead in the conversation, described plainly before you make them.
 
 ## Working here
@@ -53,4 +53,4 @@ If any of these fails, comment on the pull request and tell Gus instead of mergi
 - Give Gus the draft review link and clearly distinguish **stored**, **drafted**, **transferred**, and **published** status. A successful upload is not a published post.
 
 ## Naming pull requests and issues
-Whenever you write a pull-request or issue number in text a person will read (comments, reviews, pull-request bodies, handoffs, Asana tasks, messages to Gus), write it as `#123 [short name]`, for example `#123 [Worker CPU rebuild]`. Name it at the first mention in each text; later mentions in the same text may use the bare number. Keep the short name to a few words that say what the change does. This does not apply to branch names, commit subjects or code.
+The naming rule for pull-request and issue numbers is central: see GSGrimoire/gs-orchestrator `AGENTS.md`, Naming pull requests and issues. It applies here unchanged.
