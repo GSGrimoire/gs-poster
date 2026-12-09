@@ -51,3 +51,6 @@ If any of these fails, comment on the pull request and tell Gus instead of mergi
 - After the editor uploads, call `check_upload` using its `upload://` reference. Only use media with `ready: true` in `draft_post` or `update_draft`.
 - For TikTok-only drafts, select `facebook_enabled:false, tiktok_enabled:true` and provide the image references in carousel order or the MP4 as `video`. TikTok requires a separate, explicit PIN-confirmed web action and does not automatically follow the calendar time.
 - Give Gus the draft review link and clearly distinguish **stored**, **drafted**, **transferred**, and **published** status. A successful upload is not a published post.
+
+## Naming pull requests and issues
+Whenever you write a pull-request or issue number in text a person will read (comments, reviews, pull-request bodies, handoffs, Asana tasks, messages to Gus), write it as `#123 [short name]`, for example `#123 [Worker CPU rebuild]`. Name it at the first mention in each text; later mentions in the same text may use the bare number. Keep the short name to a few words that say what the change does. This does not apply to branch names, commit subjects or code.
