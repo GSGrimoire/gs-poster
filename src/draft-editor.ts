@@ -6,6 +6,7 @@
  */
 import { actionWarning, esc, helpTip } from "./html.ts";
 import { renderEditorialReview } from "./preflight.ts";
+import { mediaLooksPending } from "./validate.ts";
 import { tiktokMedia, type BlueskyDraft, type EditorDraft, type Post } from "./db.ts";
 import { BSKY_TEXT_LIMIT, textLength } from "./bluesky.ts";
 import { localToUtc, toLocalInput } from "./time.ts";
@@ -482,6 +483,7 @@ export function renderDraftEditor(v: EditorView): string {
         `<li>${actionWarning(message, releaseLink(platform, message), "e")}</li>`).join("")}</ul>` : ""}
       ${p.facebook_enabled && p.images.length > 12 ? `<label><input type="checkbox" name="reviewed_all_images" value="1" required> I reviewed all ${p.images.length} Facebook photos.</label>` : ""}
       ${v.mediaLooksPending ? `<label><input type="checkbox" name="publish_without_media" value="1"> The name says media is pending, but Facebook has none. Publish without media anyway.</label>` : ""}
+      ${p.bluesky && !p.bluesky.images.length && !p.bluesky.video && mediaLooksPending(p.label, p.release) ? `<label><input type="checkbox" name="publish_bluesky_without_media" value="1"> The name says media is pending, but Bluesky has no images or video. Publish to Bluesky without media anyway.</label>` : ""}
       ${fbBs && p.scheduled_at ? `<label class="rollover"><input type="checkbox" name="auto_rollover" value="1"> Automatically move to the next valid time if necessary</label>
       ${helpTip("Automatic schedule adjustment", "If the time is too close, this moves it to the earliest valid time. Otherwise you need to pick a new time.")}` : ""}
       ${igBlock}
@@ -1348,6 +1350,9 @@ export const DRAFT_EDITOR_JS = INSTAGRAM_PLAN_JS + String.raw`
   let copyConfirmed = false;
   function setVersion(v) {
     document.querySelectorAll('input[name="expected_updated_at"]').forEach(i => { i.value = v; });
+    // A media override belongs to the saved version, not a later autosave.
+    const blueskyOverride = document.querySelector('input[name="publish_bluesky_without_media"]');
+    if (blueskyOverride) blueskyOverride.checked = false;
     const panel = document.getElementById("draft-media-panel");
     if (panel) panel.dataset.version = v;
   }

@@ -688,7 +688,8 @@ async function postPage(env: Env, session: Session, id: string, state: PageState
         <input id="when" type="datetime-local" name="when" value="${esc(whenValue)}">
         <p class="hint">Leave empty to post the moment you approve. Otherwise between 12 minutes and 30 days from now.</p>
         ${p.images.length > 12 ? `<label><input type="checkbox" name="reviewed_all_images" value="1" required> I reviewed every photo in the full sequence above.</label>` : ""}
-        ${mediaLooksPending(p.label, p.release) && !p.images.length && !p.video ? `<label><input type="checkbox" name="publish_without_media" value="1"> This post's name says media is pending, but it has no images or video. Publish without media anyway.</label>` : ""}
+        ${p.facebook_enabled && mediaLooksPending(p.label, p.release) && !p.images.length && !p.video ? `<label><input type="checkbox" name="publish_without_media" value="1"> This post's name says media is pending, but Facebook has no images or video. Publish without media anyway.</label>` : ""}
+        ${p.bluesky && !p.bluesky.images.length && !p.bluesky.video && mediaLooksPending(p.label, p.release) ? `<label><input type="checkbox" name="publish_bluesky_without_media" value="1"> The name says media is pending, but Bluesky has no images or video. Publish to Bluesky without media anyway.</label>` : ""}
         <label for="pin">PIN</label>
         <input id="pin" type="password" name="pin" inputmode="numeric" autocomplete="off" required>
         <div class="row"><button class="primary">Approve and ${p.scheduled_at ? "schedule" : "post"}</button></div>
@@ -1277,6 +1278,10 @@ async function postAction(req: Request, env: Env, session: Session, id: string, 
     }
     const bluesky: BlueskyDraft | null = blueskySelected ? current.bluesky : null;
     if (bluesky) {
+      if (!bluesky.images.length && !bluesky.video && mediaLooksPending(current.label, current.release) &&
+          form.get("publish_bluesky_without_media") !== "1") {
+        return postPage(env, session, id, { error: "This post's name says media is pending, but Bluesky has no images or video. Attach the media, or tick \"Publish to Bluesky without media anyway\"." }, 400);
+      }
       const problems = checkBluesky(bluesky);
       if (problems.length) return postPage(env, session, id, { error: "Fix in the editor and save first: " + problems.join(" ") }, 400);
     }
