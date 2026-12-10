@@ -10,7 +10,7 @@ Four transfer paths are documented below. Which paths are usable depends on the 
 
 ### A. Direct transfer when the assistant has file-system or code-execution access
 
-1. In Claude Code or another file-capable environment, ask for `request_upload` with the image or video filename.
+1. In Codex, Claude Code or another file-capable environment that can send the source file to GS Poster, ask for `request_upload` with the image or video filename. For multiple files, call `request_uploads` once with filenames in the intended order.
 2. The tool returns a short-lived `upload_url`, one-time `upload://` reference and a suggested `curl -T` command.
 3. Use the environment's file tool to upload the actual bytes, not a text transcript or a rendered description. Example:
 
@@ -18,8 +18,8 @@ Four transfer paths are documented below. Which paths are usable depends on the 
    curl --fail-with-body --silent --show-error --upload-file "/path/to/my-image.png" "<one-time upload_url>"
    ```
 
-4. Call `check_upload` using the private reference. It must return `ready: true` before using the media in a post.
-5. Call `draft_post` with the media reference, chosen platforms, caption and name. TikTok-only drafts use `facebook_enabled: false`, `tiktok_enabled: true`, no Bluesky target. Facebook/Bluesky can also be selected.
+4. Call `check_upload` using the private reference, or `check_uploads` with the ordered batch. Each file must return `ready: true` before you use it in a post.
+5. Use the ready references with `draft_post` or `update_draft`, along with the intended platforms and caption. TikTok-only drafts use `facebook_enabled: false` and `tiktok_enabled: true`.
 6. Return the draft's `review_url` for inspection. **Never automatically publish.** TikTok transfers require a separate editor action on the GS Poster review page.
 
 A failed or ambiguous upload must not be assumed complete. Check the status first and request a fresh link if the original has been consumed. For this direct one-time upload mechanism, the current limits in `src/upload.ts` are 10 MiB per image and 50,000,000 bytes per MP4 video. The separate GitHub staging importer in path D has a lower MP4 limit of 20,000,000 bytes (`src/github-staging.ts`). Neither limit overrides a destination platform's own delivery restrictions.
@@ -42,7 +42,9 @@ This involves an explicit file selection in your browser, but requires **no GitH
 
 ### C. ChatGPT attachments (native)
 
-In ChatGPT, attach the files and ask for `import_chatgpt_files`. ChatGPT passes the attachments to GS Poster directly; nothing is typed or base64-encoded by the model. Deployed 30 October 2026 (`082cf7b`); live acceptance still outstanding (issue #32). If the tool is missing or refuses a file, use path B.
+In ChatGPT, attach the files and ask for `import_chatgpt_files`. On clients that support file transfer, ChatGPT provides temporary file inputs and GS Poster copies the bytes to private R2. Native import supports images up to 10 MiB and MP4 up to 20,000,000 bytes. Live acceptance is tracked in [issue #32](https://github.com/GSGrimoire/gs-poster/issues/32).
+
+If the import stops, retain completed references and check any recoverable reference before retrying. Report the `stopped_code` and `stopped_at_index` when available. They identify the failure stage and the file's position in the batch. Keep temporary download URLs and file IDs out of reports. If ChatGPT blocks file sharing or the client cannot provide the bytes, use the signed-in flow in path B. Use path A for files created in or explicitly supplied to a coding environment for direct transfer.
 
 ### D. Claude cloud sessions (claude.ai with code tools)
 

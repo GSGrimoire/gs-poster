@@ -37,7 +37,7 @@ export async function createChatUploadBatch(env:Env,origin:string,actor:string,f
   }
   return {
     requested:names.length,created:uploads.length,uploads,stopped_reason,
-    note:"Each upload page expires after ten minutes. Upload files in carousel order, verify with check_uploads, and only then create an unapproved post draft. No media was published."
+    note:"Each link expires after ten minutes. Verify the references in carousel order with check_uploads before creating or updating an unapproved draft."
   };
 }
 
