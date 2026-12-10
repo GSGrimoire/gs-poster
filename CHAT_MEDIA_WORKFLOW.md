@@ -6,7 +6,7 @@ The GS Poster remote Model Context Protocol (MCP) connection supports private me
 
 The connector does **not** automatically receive the binary bytes of every image or video attached to a Claude or ChatGPT conversation. Access depends on which file tools the chat application exposes to the assistant. Never assume that seeing the image in a model conversation means the remote MCP server can read the file.
 
-Two workflows are supported:
+Four transfer paths are documented below. Which paths are usable depends on the assistant's access to original file bytes and the selected upload mechanism.
 
 ### A. Direct transfer when the assistant has file-system or code-execution access
 
@@ -22,7 +22,7 @@ Two workflows are supported:
 5. Call `draft_post` with the media reference, chosen platforms, caption and name. TikTok-only drafts use `facebook_enabled: false`, `tiktok_enabled: true`, no Bluesky target. Facebook/Bluesky can also be selected.
 6. Return the draft's `review_url` for inspection. **Never automatically publish.** TikTok transfers require a separate editor action on the GS Poster review page.
 
-A failed or ambiguous upload must not be assumed complete. Check the status first and request a fresh link if the original has been consumed. The existing upload limit is 10 MiB for images and 20,000,000 bytes for MP4 video.
+A failed or ambiguous upload must not be assumed complete. Check the status first and request a fresh link if the original has been consumed. For this direct one-time upload mechanism, the current limits in `src/upload.ts` are 10 MiB per image and 50,000,000 bytes per MP4 video. The separate GitHub staging importer in path D has a lower MP4 limit of 20,000,000 bytes (`src/github-staging.ts`). Neither limit overrides a destination platform's own delivery restrictions.
 
 ### B. Browser handoff when the chat client cannot read the attachment bytes
 
@@ -49,24 +49,47 @@ In ChatGPT, attach the files and ask for `import_chatgpt_files`. ChatGPT passes 
 **Why path A does not work here:** a Claude cloud session cannot reach `gs-poster.goofyspook.workers.dev`; its network allowlist refuses the connection (verified 30 October 2026). It can, however, call the GitHub API for repositories attached to the session. So Claude uses the private staging repository and `import_github_blob`, with the real file bytes read from disk by the shell.
 
 - **Staging repository:** `GSGrimoire/GSGrimoire-gs-poster-media-staging` (private). This is the same repository named in the Worker secret `GITHUB_STAGING_REPO`; `check_setup` reports it reachable and private.
-- **One-time owner step (blocking as of 30 Oct):** the Claude GitHub App must be allowed to see this repository. In GitHub: Settings, Applications, the Claude app, Configure, Repository access, add `GSGrimoire-gs-poster-media-staging`. Until then `add_repo` reports "you don't have access".
+- **Access prerequisite:** the 30 October report that Claude's GitHub App could not access the staging repository is historical. On 17 November, the owner recorded in the existing Asana media-intake task that the Claude GitHub App could see and write to this private repository. Recheck repository access in the actual Claude session before using this path; do not request permission changes solely on the basis of the older report. No live seven-image carousel plus MP4 acceptance has yet been recorded for issue #50.
+- **Import limits:** `src/github-staging.ts` currently accepts at most 10 MiB per image and 20,000,000 bytes per MP4. For a larger video, use the supported direct/browser upload path if available and within its separate limit, or prepare a compliant smaller file. Do not assume the staging importer shares the 50,000,000-byte direct-upload limit.
 - **Per release, in a Claude session:**
   1. Attach the staging repository with push access.
   2. The session's proxy refuses GitHub's REST `create_blob` endpoint (HTTP 403, verified 30 Oct), but it allows `git push`. So commit the files to a throwaway branch and push; git's blob SHA is exactly GitHub's blob SHA. In the shell (never type the bytes):
 
      ```sh
      git init -q staging && cd staging
-     cp /path/to/slides/*.png .
-     git add . && git commit -q -m "media: <release>"
+     # Copy the actual original media for this release; uncomment only files that exist:
+     # cp /path/to/slides/*.png .
+     # cp "/path/to/reel.mp4" .
+     staged=0
+     for f in ./*.png ./*.mp4; do
+       [ -f "$f" ] || continue
+       git add -- "$f"
+       staged=1
+     done
+     if [ "$staged" -eq 0 ]; then
+       printf '%s\n' 'No PNG or MP4 files to stage; stop before commit.' >&2
+       exit 1
+     fi
+     if git diff --cached --quiet; then
+       printf '%s\n' 'No changed media files staged; stop before commit.' >&2
+       exit 1
+     fi
+     git commit -q -m "media: <release>"
      git push https://github.com/GSGrimoire/GSGrimoire-gs-poster-media-staging HEAD:refs/heads/media/<release-slug>
-     for f in *.png; do echo "$f $(git hash-object "$f") $(sha256sum "$f" | cut -d' ' -f1)"; done
+     for f in *.png *.mp4; do
+       [ -f "$f" ] || continue
+       printf '%s ' "$f"
+       git hash-object "$f"
+       sha256sum "$f"
+     done
      ```
 
-     Git may print "push negotiation failed; proceeding anyway"; that is harmless. Tested 30 Oct with a 4.4 MB PNG: the blob read back through the GitHub API had the identical SHA-256.
-  3. Call `import_github_blob` per file with the filename, blob SHA and `expected_sha256`, in order.
-  4. Call `check_uploads` with all references in order; use only `ready: true` files.
-  5. `draft_post` or `update_draft`. Never publish; Gus approves.
-- **Branch clean-up:** the proxy also refuses branch deletion, so Claude cannot remove `media/...` branches. Gus or ChatGPT deletes them after import; GS Poster keeps its own copy in R2. Deleting and recreating the staging repository purges everything.
+     Some historical Claude proxy runs printed "push negotiation failed; proceeding anyway" even when a push later succeeded. **Do not assume this warning is harmless or proof of success.** Verify the remote branch contains the expected commit, filenames and blob SHAs before import. When the Claude session can download a blob independently, compare the downloaded bytes with the original local SHA-256 as additional evidence; do not assume the proxy makes this readback available. A 4.4 MB PNG was tested on 30 October with matching original/readback SHA-256; this does not establish acceptance for a new release, a carousel, or an MP4.
+  3. Record the SHA-256 of every original local PNG and MP4 and verify the pushed commit, filename and Git blob SHA. Downloading and hashing the remote blob separately is useful additional evidence when permitted, **not a prerequisite**: `import_github_blob` downloads the selected blob and the Worker compares its SHA-256 to the supplied original `expected_sha256`, refusing a mismatch. Always supply the original local digest, never one calculated solely from a downloaded copy. If the original digest or the remote commit/blob identity cannot be checked, or the importer rejects the file, stop and report the transfer as unverified.
+  4. Call `import_github_blob` per file with the exact filename, remote blob SHA and independently recorded original `expected_sha256`, in order. Include a reel MP4 only when the staging-import size limit permits it.
+  5. Call `check_uploads` with all references in order; use only `ready: true` files. Verify attached draft media count and order against the source manifest, with the video separately accounted for.
+  6. `draft_post` or `update_draft` and return the unapproved review page. Never publish; Gus approves.
+- **Branch clean-up and retention:** the historical Claude proxy also refused branch deletion. After `check_uploads` verifies readiness and the draft attachments have been checked, an authorized repository maintainer may delete the temporary `media/...` branch using an approved route. This removes a branch reference, not necessarily every retained copy or historical Git object. Deleting or recreating a staging repository is destructive and does **not** establish complete erasure of cached, backed-up or otherwise retained data. Apply the relevant GitHub and Cloudflare storage-retention policies; never treat cleanup as proof of privacy or original-file hash acceptance.
 - Already-public art (the image library) may still be drafted by its raw URL. Do not put unreleased slides in the public library just to reach GS Poster.
 
 ## Composer recommendations for Claude
