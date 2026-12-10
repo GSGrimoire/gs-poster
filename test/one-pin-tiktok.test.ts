@@ -233,6 +233,48 @@ test("TikTok refused: Facebook still approved, both outcomes shown, nothing retr
   assert.equal((await getPost(db,p.id))!.status,"publishing");
 });
 
+// A database failure in the sibling approval must not erase the successful
+// TikTok outcome or leave the owner thinking it is safe to send it again.
+test("TikTok success survives a throwing sibling approval claim without resending",async()=>{
+  for(const sibling of ["facebook","bluesky"]){
+    await reset();await connectTikTok();
+    const p=await ttDraft({facebook:sibling==="facebook",scheduledH:3});
+    if(sibling==="bluesky") await db.prepare(
+      "INSERT INTO bluesky_targets (post_id,caption,facebook_enabled) VALUES (?,?,0)").bind(p.id,MSG).run();
+    const before=await getPost(db,p.id);
+    const selected={ ["target_"+sibling]:"1" };
+    const failure="one-pin injected sibling claim failure";
+    // The test database alone rejects the draft-to-publishing transition.
+    // The TikTok transfer has already been durably recorded at that point.
+    await db.prepare(`CREATE TRIGGER one_pin_fail_sibling BEFORE UPDATE OF status ON posts
+      WHEN OLD.status='draft' AND NEW.status='publishing'
+      BEGIN SELECT RAISE(ABORT,'one-pin injected sibling claim failure'); END`).run();
+    try {
+      const r=await approve(p,selected);
+      const html=await r.text();
+      assert.equal(r.status,200,sibling);
+      assert.match(html,/TikTok: 3-photo carousel sent to your TikTok inbox now/);
+      assert.ok(html.includes((sibling==="facebook"?"Facebook":"Bluesky")+": "),sibling);
+      assert.ok(html.includes(failure),sibling+" reports the thrown claim failure");
+      const sent=await transfer(p.id);
+      assert.equal(sent?.status,"processing");
+      assert.match(sent?.publish_id??"",/^v_pub_test_\d+$/);
+      assert.deepEqual(await getPost(db,p.id),before,"failed sibling claim leaves the saved draft unchanged");
+      assert.equal(await db.prepare("SELECT status FROM facebook_upload_jobs WHERE post_id=?").bind(p.id).first(),null);
+      assert.deepEqual(outbound.map(c=>c.method+" "+new URL(c.url).pathname),["POST /v2/post/publish/content/init/"]);
+      outbound.length=0;
+      const again=await approve(p,selected);
+      assert.equal(again.status,400);
+      assert.match(await again.text(),/Already sent to TikTok/);
+      assert.deepEqual(await transfer(p.id),sent);
+      assert.deepEqual(await getPost(db,p.id),before);
+      assert.equal(outbound.length,0,"repeated approval sends nothing");
+    } finally {
+      await db.prepare("DROP TRIGGER one_pin_fail_sibling").run();
+    }
+  }
+});
+
 test("TikTok outcome unclear: recorded for review, and a later approval cannot resend",async()=>{
   await reset();await connectTikTok();tiktokMode="network";
   const p=await ttDraft();
