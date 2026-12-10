@@ -46,7 +46,7 @@ afterEach(() => {
   assert.ok(outbound.every(path => path.endsWith("/media") || path.endsWith("/fixture-container")));
 });
 
-function observe(fault?: "probe" | "facebook") {
+function observe(fault?: "probe" | "facebook", extra: Partial<Env> = {}) {
   const sql: string[] = [];
   const tracked = {
     prepare(statement: string) {
@@ -63,7 +63,7 @@ function observe(fault?: "probe" | "facebook") {
     },
   } as D1Database;
   const env = { DB: tracked, FB_PAGE_ID: "123", FB_PAGE_TOKEN: "local-only", GRAPH_VERSION: "v24.0", IG_USER_ID: IG_ID,
-    PUBLIC_ORIGIN: "https://poster.test" } as Env;
+    PUBLIC_ORIGIN: "https://poster.test", ...extra } as Env;
   return { env, sql };
 }
 
@@ -94,9 +94,9 @@ async function instagram(status: string, lease: string | null, dueAt = approveTi
   const id = orphan ? "deleted_fixture" : (await createPost(db, { message: "Local fixture", images: [],
     scheduled_at: dueAt, created_by: "test" })).id;
   await db.prepare(`INSERT INTO instagram_jobs (post_id, status, kind, due_at, caption, frame, items,
-    container_id, processing_since, lease_until, created_by, updated_at)
-    VALUES (?, ?, 'IMAGE', ?, 'Local fixture', '1:1', '[]', 'fixture-container', ?, ?, 'test', ?)`)
-    .bind(id, status, dueAt, approveTime(), lease, approveTime()).run();
+    container_id, processing_since, lease_until, created_by, updated_at, ig_user_id)
+    VALUES (?, ?, 'IMAGE', ?, 'Local fixture', '1:1', '[]', 'fixture-container', ?, ?, 'test', ?, ?)`)
+    .bind(id, status, dueAt, approveTime(), lease, approveTime(), IG_ID).run();
   return () => db.prepare("SELECT status, ambiguous, lease_until FROM instagram_jobs WHERE post_id = ?")
     .bind(id).first<{ status: string; ambiguous: number; lease_until: string | null }>();
 }
@@ -116,6 +116,16 @@ test("one read-only probe skips an idle tick, even with future, protected and ma
   await processScheduledWork(env);
   assert.equal(sql.length, 1);
   assert.match(sql[0], /^SELECT .*has_work/s);
+  assert.deepEqual(outbound, []);
+});
+
+test("an idle tick still runs the Threads batch, which also renews the Threads sign-in", async () => {
+  const { env, sql } = observe(undefined, { THREADS_APP_ID: "1234567890", THREADS_APP_SECRET: "local-only",
+    COOKIE_SECRET: "local-only-cookie-secret" });
+  await processScheduledWork(env);
+  assert.match(sql[0], /^SELECT .*has_work/s);
+  assert.ok(sql.some(statement => /threads_accounts/.test(statement)), "Threads renewal must be checked on an idle tick");
+  assert.ok(sql.some(statement => /threads_jobs/.test(statement)), "due Threads jobs must be looked for on an idle tick");
   assert.deepEqual(outbound, []);
 });
 
