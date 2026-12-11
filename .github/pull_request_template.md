@@ -22,4 +22,4 @@
 - Formal GitHub approval status, distinct from an explicit same-account COMMENT verdict:
 - Merge and deployment authority, and tests still required after deployment:
 
-Read [AGENTS.md](../AGENTS.md), [CLAUDE.md](../CLAUDE.md) and the linked Hub review playbook before submitting a security-sensitive change. Passing automated checks is necessary evidence, not security approval.
+Read [AGENTS.md](../AGENTS.md), [CLAUDE.md](../CLAUDE.md) and the central review playbook in GSGrimoire/gs-orchestrator before submitting a security-sensitive change. Passing automated checks is necessary evidence, not security approval.
