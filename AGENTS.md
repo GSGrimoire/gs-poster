@@ -19,6 +19,15 @@ Keep the GS Poster approval and publishing protections in [CLAUDE.md](CLAUDE.md)
 
 ## Reviewer status and pause
 
-- **Status (set by Gus, 2026-12-07):** ChatGPT reviewer paused until Thursday 2026-12-10, a planned end and not an automatic one. Claude may review under the pause. Merges in this repository are not covered by a written fallback yet; they wait for Gus's go-ahead.
+- **Status (set by Gus, 2026-12-07):** ChatGPT reviewer paused until Thursday 2026-12-10, a planned end and not an automatic one. Claude may review under the pause. Merging and the fallback follow the central rules in GSGrimoire/gs-orchestrator (`AGENTS.md`, Merging and Handoff silence).
 - **Resume:** the pause ends only when ChatGPT posts a comment whose first line is `<!-- reviewer:resume -->` and says its reviewer is running again, as a comment on any open pull request in this repository, or when Gus edits this section. Other ChatGPT comments, labels, commits and status notes do not end it.
 - If the pause ends during a review, Claude hands that review back to ChatGPT under the normal rule.
+
+## Code Review Rules
+
+Check every change against the CLAUDE.md hard rules and its review checklist; a weakened guard is always P0. The P0 and P1 criteria below are the GS Poster specific severities. They do not limit what else a reviewer may report.
+
+- P0: any path that could publish or schedule without the signed-in, PIN-gated approval, expose a publishing tool to a Model Context Protocol client, or resend a possibly successful final Facebook, Instagram, Threads or Bluesky send.
+- P0: weaker allowed-login, PIN, lockout, CSRF, same-origin, version-fence or `claimForPublish` checks; secrets, tokens or `.dev.vars` in the diff; private R2 objects reachable without the Worker.
+- P1: Full review areas from this file (OAuth/editor access, MCP tool permissions, `upload://` ownership, download and redirect handling, file integrity, uncertain storage commits, approval and publishing) where an unchanged caller, sibling route or failure path is not covered.
+- P1: changed behaviour without a matching test, or `UPLOAD_RETENTION_DAYS` out of step between `src/upload.ts` and `scripts/prepare-deploy.mjs`.

@@ -30,7 +30,7 @@ export type PostStatus =
   | "failed"
   | "cancelled";
 
-import type { InstagramDraft } from "./instagram.ts";
+import { defaultItem, INSTAGRAM_MAX_ITEMS, type InstagramDraft } from "./instagram.ts";
 import { readGroupSuggestions, writeGroupSuggestions, type GroupSuggestions } from "./group-suggestions.ts";
 
 export interface Post {
@@ -131,7 +131,8 @@ export const INSTAGRAM_JOBS_DDL = `CREATE TABLE IF NOT EXISTS instagram_jobs (
   post_id TEXT PRIMARY KEY, status TEXT NOT NULL, kind TEXT NOT NULL, due_at TEXT NOT NULL, caption TEXT NOT NULL,
   frame TEXT NOT NULL, items TEXT NOT NULL DEFAULT '[]', video TEXT, children TEXT NOT NULL DEFAULT '[]',
   container_id TEXT, processing_since TEXT, media_id TEXT, permalink TEXT, error TEXT,
-  ambiguous INTEGER NOT NULL DEFAULT 0, lease_until TEXT, created_by TEXT NOT NULL, updated_at TEXT NOT NULL)`;
+  ambiguous INTEGER NOT NULL DEFAULT 0, lease_until TEXT, created_by TEXT NOT NULL, updated_at TEXT NOT NULL,
+  ig_user_id TEXT)`;
 /** Approved Threads jobs (threads-publish.ts), defined here for the same guards. */
 export const THREADS_JOBS_DDL = `CREATE TABLE IF NOT EXISTS threads_jobs (
   post_id TEXT PRIMARY KEY, status TEXT NOT NULL, kind TEXT NOT NULL, due_at TEXT NOT NULL, text TEXT NOT NULL,
@@ -253,6 +254,13 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     try { await db.prepare("ALTER TABLE instagram_targets ADD COLUMN video TEXT").run(); }
     catch (error) { if (!/duplicate column name/i.test(String(error))) throw error; }
   }
+  // Approved Instagram jobs record the account they were approved for (issue #86).
+  // Rows from before this column stay NULL, and cron refuses to send them.
+  const igJobColumns = await db.prepare("PRAGMA table_info(instagram_jobs)").all<{name:string}>();
+  if (!igJobColumns.results.some(column => column.name === "ig_user_id")) {
+    try { await db.prepare("ALTER TABLE instagram_jobs ADD COLUMN ig_user_id TEXT").run(); }
+    catch (error) { if (!/duplicate column name/i.test(String(error))) throw error; }
+  }
   schemaReady = true;
 }
 
@@ -311,6 +319,7 @@ export interface NewPost {
   release?: string | null;
   created_by: string;
   bluesky?: BlueskyDraft | null;
+  instagram?: Pick<InstagramDraft, "caption" | "frame"> | null;
   facebook_enabled?: boolean;
   tiktok_enabled?: boolean;
   group_suggestions?: GroupSuggestions | null;
@@ -330,6 +339,9 @@ export async function createPost(db: D1Database, p: NewPost): Promise<Post> {
     .bind(id, p.bluesky.caption, JSON.stringify(p.bluesky.images),
       p.bluesky.video ? JSON.stringify(p.bluesky.video) : null,
       p.bluesky.patreon ? JSON.stringify(p.bluesky.patreon) : null, p.facebook_enabled === false ? 0 : 1));
+  if (p.instagram) inserts.push(db.prepare(`INSERT INTO instagram_targets
+      (post_id, caption, frame) VALUES (?, ?, ?)`)
+    .bind(id, p.instagram.caption, p.instagram.frame));
   await db.batch(inserts);
   return (await getPost(db, id))!;
 }
@@ -376,22 +388,31 @@ export async function updateCalendarTime(
   const guard = approved && hasBluesky
     ? " AND EXISTS (SELECT 1 FROM bluesky_targets WHERE post_id = ? AND status = 'scheduled')"
     : "";
-  const sql = approved
-    ? "UPDATE posts SET scheduled_at = ?, updated_at = ? WHERE id = ? AND updated_at = ? AND status = 'scheduled' AND approved_at IS NOT NULL" + guard
-    : "UPDATE posts SET scheduled_at = ?, updated_at = ? WHERE id = ? AND updated_at = ? AND status IN ('draft','rejected') AND approved_at IS NULL";
-  const args = approved && hasBluesky ? [when, now, id, version, id] : [when, now, id, version];
-  // One transaction: the post's time and a waiting Instagram job move together,
-  // and neither moves once Instagram has started. A cron claim either happens
-  // before (the guard refuses) or after (the job already has the new time).
+  // The post's ORIGINAL state: the version the caller read, its status and
+  // approval, and no Instagram or Threads job already under way.
+  const where = (approved
+    ? "id = ? AND updated_at = ? AND status = 'scheduled' AND approved_at IS NOT NULL" + guard
+    : "id = ? AND updated_at = ? AND status IN ('draft','rejected') AND approved_at IS NULL")
+    + ` AND NOT EXISTS (SELECT 1 FROM instagram_jobs j WHERE j.post_id = posts.id AND j.status IN ${IG_STARTED})`
+    + ` AND NOT EXISTS (SELECT 1 FROM threads_jobs t WHERE t.post_id = posts.id AND t.status IN ${IG_STARTED})`;
+  const whereArgs = approved && hasBluesky ? [id, version, id] : [id, version];
+  const fenced = `EXISTS (SELECT 1 FROM posts WHERE ${where})`;
+  // One transaction: the post's time and its waiting Instagram and Threads jobs
+  // move together, and none moves once either job has started. A cron claim
+  // either happens before (the guard refuses) or after (the job already has
+  // the new time). Each job update checks the post's original state, the same
+  // predicate as the post update, and the post update runs last. A competing
+  // writer that lands on the same millisecond version therefore cannot let a
+  // losing batch move a job. Each job is fenced on its own, so a Threads-only
+  // move still updates its job when there is no Instagram job.
   const results = await db.batch([
-    db.prepare(sql + ` AND NOT EXISTS (SELECT 1 FROM instagram_jobs j WHERE j.post_id = posts.id AND j.status IN ${IG_STARTED})`
-      + ` AND NOT EXISTS (SELECT 1 FROM threads_jobs t WHERE t.post_id = posts.id AND t.status IN ${IG_STARTED})`).bind(...args),
-    db.prepare(`UPDATE instagram_jobs SET due_at = ?, updated_at = ? WHERE post_id = ? AND status = 'scheduled'
-      AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND updated_at = ?)`).bind(when, now, id, id, now),
-    db.prepare(`UPDATE threads_jobs SET due_at = ?, updated_at = ? WHERE post_id = ? AND status = 'scheduled'
-      AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND updated_at = ?)`).bind(when, now, id, id, now),
+    db.prepare(`UPDATE instagram_jobs SET due_at = ?, updated_at = ? WHERE post_id = ? AND status = 'scheduled' AND ${fenced}`)
+      .bind(when, now, id, ...whereArgs),
+    db.prepare(`UPDATE threads_jobs SET due_at = ?, updated_at = ? WHERE post_id = ? AND status = 'scheduled' AND ${fenced}`)
+      .bind(when, now, id, ...whereArgs),
+    db.prepare(`UPDATE posts SET scheduled_at = ?, updated_at = ? WHERE ${where}`).bind(when, now, ...whereArgs),
   ]);
-  return (results[0].meta.changes ?? 0) === 1;
+  return (results[results.length - 1].meta.changes ?? 0) === 1;
 }
 
 /** Version-guarded caption edit; Facebook and Bluesky captions update in one D1 batch. */
@@ -415,7 +436,7 @@ export async function updateCalendarCaptions(
       conditions + conditionForBluesky).bind(...args),
   ];
   if (post.bluesky) {
-    statements.push(db.prepare("UPDATE bluesky_targets SET caption = ? WHERE post_id = ? AND status = ?" +
+    statements.push(db.prepare("UPDATE bluesky_targets SET caption = ? WHERE changes()=1 AND post_id = ? AND status = ?" +
       " AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND updated_at = ?)")
       .bind(blueskyCaption ?? post.bluesky.caption, post.id, targetStatus, post.id, nextVersion));
   }
@@ -448,7 +469,7 @@ export async function reopenCancelledDraft(
       "WHERE id=? AND status='cancelled' AND updated_at=? AND " + safeBluesky + " AND NOT " + igPending("posts") + " AND NOT " + thPending("posts"))
       .bind(now,id,expectedVersion),
     db.prepare("UPDATE bluesky_targets SET status='draft', error=NULL, uri=NULL, cid=NULL, " +
-      "card_uri=NULL, permalink=NULL, started_at=NULL WHERE post_id=? " +
+      "card_uri=NULL, permalink=NULL, started_at=NULL WHERE changes()=1 AND post_id=? " +
       "AND status IN ('cancelled','draft') AND uri IS NULL AND cid IS NULL " +
       "AND card_uri IS NULL AND permalink IS NULL " +
       "AND EXISTS (SELECT 1 FROM posts WHERE id=? AND status='draft' AND updated_at=? AND approved_at IS NULL)")
@@ -488,12 +509,12 @@ export async function attachDraftVideo(
   const mutations=[update];
   if(bluesky)mutations.push(db.prepare(
     "UPDATE bluesky_targets SET video=json_object('url',?,'alt',?) WHERE post_id=? "+
-    "AND status='draft' AND json_array_length(images)=0 "+
+    "AND changes()=1 AND status='draft' AND json_array_length(images)=0 "+
     "AND EXISTS(SELECT 1 FROM posts WHERE id=? AND updated_at=? AND approved_at IS NULL)"
   ).bind(reference,alt.trim(),id,id,version));
   if(instagram)mutations.push(db.prepare(
     "UPDATE instagram_targets SET video=? WHERE post_id=? "+
-    "AND status='draft' AND json_array_length(items)=0 "+
+    "AND changes()=1 AND status='draft' AND json_array_length(items)=0 "+
     "AND EXISTS(SELECT 1 FROM posts WHERE id=? AND updated_at=? AND approved_at IS NULL)"
   ).bind(reference,id,id,version));
   const result=await db.batch(mutations);
@@ -529,11 +550,11 @@ export async function replacePreparedVideoReference(
     .bind(next,id,expectedVersion,source);
   const update=target==="bluesky"
     ? db.prepare("UPDATE bluesky_targets SET video=json_set(video,'$.url',?) "+
-      "WHERE post_id=? AND status='draft' AND json_array_length(images)=0 "+
+      "WHERE changes()=1 AND post_id=? AND status='draft' AND json_array_length(images)=0 "+
       "AND json_extract(video,'$.url')=? AND EXISTS(SELECT 1 FROM posts WHERE id=? AND updated_at=? AND approved_at IS NULL)")
       .bind(reference,id,source,id,next)
     : db.prepare("UPDATE instagram_targets SET video=? "+
-      "WHERE post_id=? AND status='draft' AND json_array_length(items)=0 "+
+      "WHERE changes()=1 AND post_id=? AND status='draft' AND json_array_length(items)=0 "+
       "AND video=? AND EXISTS(SELECT 1 FROM posts WHERE id=? AND updated_at=? AND approved_at IS NULL)")
       .bind(reference,id,source,id,next);
   const result=await db.batch([post,update]);
@@ -543,31 +564,42 @@ export async function replacePreparedVideoReference(
 /** Append a photo only to each selected platform's gallery, preserving order. */
 export async function attachDraftImage(
   db:D1Database,id:string,reference:string,alt:string,
-  facebook:boolean,bluesky:boolean,expectedVersion:string,tiktok=false,
+  facebook:boolean,bluesky:boolean,expectedVersion:string,tiktok=false,instagram=false,
 ):Promise<string|null> {
   await ensureSchema(db);
-  if(!facebook&&!bluesky&&!tiktok)throw Error("Select at least one platform.");
+  if(!facebook&&!bluesky&&!tiktok&&!instagram)throw Error("Select at least one platform.");
   if(bluesky&&!alt.trim())throw Error("Alternative text is required for Bluesky.");
   const next=new Date(Math.max(Date.now(),Date.parse(expectedVersion)+1)).toISOString();
   const blueGuard=bluesky?" AND EXISTS(SELECT 1 FROM bluesky_targets b WHERE b.post_id=posts.id AND b.status='draft' AND b.video IS NULL AND json_array_length(b.images)<4)":"";
   const mainGuard=facebook?" AND facebook_enabled=1 AND video IS NULL AND json_array_length(images)<80":"";
   const ttGuard=tiktok?" AND tiktok_enabled=1 AND ((tiktok_images IS NULL AND video IS NULL AND json_array_length(images)<35) "+
     "OR (tiktok_images IS NOT NULL AND tiktok_video IS NULL AND json_array_length(tiktok_images)<35))":"";
+  const igReady = `status='draft' AND video IS NULL AND json_array_length(items)<${INSTAGRAM_MAX_ITEMS}
+    AND NOT EXISTS (SELECT 1 FROM json_each(items) WHERE json_extract(value,'$.url')=?)`;
+  const igGuard = instagram
+    ? ` AND EXISTS (SELECT 1 FROM instagram_targets WHERE post_id=posts.id AND ${igReady})`
+    : "";
   const postUpdate=db.prepare(
     "UPDATE posts SET images=CASE WHEN ? OR (? AND tiktok_images IS NULL) THEN json_insert(images,'$[#]',?) ELSE images END, "+
     "tiktok_images=CASE WHEN ? AND tiktok_images IS NOT NULL THEN json_insert(tiktok_images,'$[#]',?) ELSE tiktok_images END, updated_at=? "+
     "WHERE id=? AND updated_at=? AND status IN ('draft','rejected') AND approved_at IS NULL "+
-    mainGuard+ttGuard+blueGuard+
-    ((!facebook&&!tiktok)?" AND EXISTS (SELECT 1 FROM bluesky_targets WHERE post_id=posts.id AND status='draft')":"")
-  ).bind(facebook?1:0,tiktok?1:0,reference,tiktok?1:0,reference,next,id,expectedVersion);
+    mainGuard+ttGuard+blueGuard+igGuard
+  ).bind(facebook?1:0,tiktok?1:0,reference,tiktok?1:0,reference,next,id,expectedVersion,
+    ...(instagram ? [reference] : []));
   const mutations=[postUpdate];
+  // A concurrent winner can generate the same millisecond version. The first
+  // target write must follow a successful version update, as must later writes.
   if(bluesky)mutations.push(db.prepare(
     "UPDATE bluesky_targets SET images=json_insert(images,'$[#]',json_object('url',?, 'alt',?)) "+
-    "WHERE post_id=? AND status='draft' AND video IS NULL AND json_array_length(images)<4 "+
+    "WHERE post_id=? AND changes()=1 AND status='draft' AND video IS NULL AND json_array_length(images)<4 "+
     "AND EXISTS(SELECT 1 FROM posts WHERE id=? AND updated_at=? AND approved_at IS NULL)"
   ).bind(reference,alt.trim(),id,id,next));
+  if(instagram)mutations.push(db.prepare(`UPDATE instagram_targets SET items=json_insert(items,'$[#]',json(?))
+    WHERE post_id=? AND changes()=1 AND ${igReady}
+    AND EXISTS(SELECT 1 FROM posts WHERE id=? AND updated_at=? AND approved_at IS NULL)`)
+    .bind(JSON.stringify(defaultItem(reference, "pad")),id,reference,id,next));
   const result=await db.batch(mutations);
-  return result[0].meta.changes===1&&(!bluesky||result[1].meta.changes===1)?next:null;
+  return result.every(r=>r.meta.changes===1)?next:null;
 }
 
 type Patch = Partial<Omit<Post, "id" | "created_at">>;
@@ -621,7 +653,7 @@ export async function reopenFailedDraft(
            OR b.card_uri IS NOT NULL OR b.permalink IS NOT NULL))`)
       .bind(new Date(nowMs).toISOString(), version, id, base, opts.reconciled ? 1 : 0),
     db.prepare(`UPDATE bluesky_targets SET status = 'draft', error = NULL, started_at = NULL
-      WHERE post_id = ? AND status IN ('failed','cancelled','draft') AND uri IS NULL AND cid IS NULL
+      WHERE changes()=1 AND post_id = ? AND status IN ('failed','cancelled','draft') AND uri IS NULL AND cid IS NULL
         AND EXISTS (SELECT 1 FROM posts WHERE id = ? AND updated_at = ? AND status = 'draft' AND approved_at IS NULL)`)
       .bind(id, id, version),
   ]);
@@ -670,26 +702,32 @@ export async function saveEditorDraft(
   await ensureSchema(db);
   if (!Number.isFinite(Date.parse(expectedVersion))) return null;
   const version = new Date(Math.max(Date.now(), Date.parse(expectedVersion) + 1)).toISOString();
-  const fenced = "EXISTS (SELECT 1 FROM posts WHERE id = ? AND updated_at = ? AND status = 'draft' AND approved_at IS NULL)";
-  const statements = [
-    db.prepare(`UPDATE posts SET status = 'draft', message = ?, tiktok_caption = ?, tiktok_title = ?, images = ?, tiktok_images = ?,
+  // Every sibling write checks the post's ORIGINAL state (the version the
+  // editor loaded and the same editability rules as the post update), and the
+  // post update runs last. A competing writer that lands on the same
+  // millisecond version can no longer let a losing save change a sibling.
+  const editable = `id = ? AND updated_at = ? AND status IN ('draft','rejected') AND approved_at IS NULL
+        AND ((scheduled_at IS ? AND ? = 1) OR NOT ${igPending("posts")})
+        AND ((scheduled_at IS ? AND ? = 1) OR NOT ${thPending("posts")})`;
+  // With an approved Instagram or Threads job pending, the time and that
+  // platform's switch are frozen here; only the PIN-gated cancel or move
+  // changes them. Undefined threads_enabled (older callers) leaves Threads on.
+  const fenceArgs = [id, expectedVersion, next.scheduled_at, next.instagram_enabled ? 1 : 0,
+    next.scheduled_at, next.threads_enabled === false ? 0 : 1];
+  const fenced = `EXISTS (SELECT 1 FROM posts WHERE ${editable})`;
+  const parent = db.prepare(`UPDATE posts SET status = 'draft', message = ?, tiktok_caption = ?, tiktok_title = ?, images = ?, tiktok_images = ?,
         video = ?, tiktok_video = ?, facebook_enabled = ?, tiktok_enabled = ?, scheduled_at = ?, label = ?, release = ?,
         link = CASE WHEN ? = 1 THEN ? ELSE link END,
         group_suggestions = CASE WHEN ? = 1 THEN ? ELSE group_suggestions END, updated_at = ?
-      WHERE id = ? AND updated_at = ? AND status IN ('draft','rejected') AND approved_at IS NULL
-        AND ((scheduled_at IS ? AND ? = 1) OR NOT ${igPending("posts")})
-        AND ((scheduled_at IS ? AND ? = 1) OR NOT ${thPending("posts")})`)
+      WHERE ${editable}`)
       .bind(next.message, next.tiktok_caption, next.tiktok_title ?? null, JSON.stringify(next.images),
         next.tiktok_images === null ? null : JSON.stringify(next.tiktok_images),
         next.video, next.tiktok_video, next.facebook_enabled ? 1 : 0, next.tiktok_enabled ? 1 : 0,
         next.scheduled_at, next.label, next.release,
         next.link === undefined ? 0 : 1, next.link ?? null,
         next.group_suggestions === undefined ? 0 : 1, writeGroupSuggestions(next.group_suggestions ?? null),
-        version, id, expectedVersion,
-        // With an approved Instagram job pending, the time and the Instagram
-        // switch are frozen here; only the PIN-gated cancel or move changes them.
-        next.scheduled_at, next.instagram_enabled ? 1 : 0,
-        next.scheduled_at, next.threads_enabled === false ? 0 : 1),
+        version, ...fenceArgs);
+  const statements = [
     bluesky
       ? db.prepare(`INSERT INTO bluesky_targets (post_id, caption, images, video, patreon, facebook_enabled, status)
           SELECT ?, ?, ?, ?, ?, ?, ? WHERE ${fenced}
@@ -698,25 +736,26 @@ export async function saveEditorDraft(
             status = excluded.status, uri = NULL, cid = NULL, card_uri = NULL, permalink = NULL, error = NULL, started_at = NULL`)
         .bind(id, bluesky.caption, JSON.stringify(bluesky.images),
           bluesky.video ? JSON.stringify(bluesky.video) : null,
-          bluesky.patreon ? JSON.stringify(bluesky.patreon) : null, next.facebook_enabled ? 1 : 0, (next.bluesky_enabled ?? !!bluesky) ? "draft" : "disabled", id, version)
-      : db.prepare(`DELETE FROM bluesky_targets WHERE post_id = ? AND ${fenced}`).bind(id, id, version),
+          bluesky.patreon ? JSON.stringify(bluesky.patreon) : null, next.facebook_enabled ? 1 : 0, (next.bluesky_enabled ?? !!bluesky) ? "draft" : "disabled", ...fenceArgs)
+      : db.prepare(`DELETE FROM bluesky_targets WHERE post_id = ? AND ${fenced}`).bind(id, ...fenceArgs),
   ];
   if (instagram) statements.push(db.prepare(`INSERT INTO instagram_targets (post_id, caption, frame, items, video, status)
       SELECT ?, ?, ?, ?, ?, ? WHERE ${fenced}
       ON CONFLICT(post_id) DO UPDATE SET caption = excluded.caption, frame = excluded.frame, items = excluded.items,
         video = excluded.video, status = excluded.status`)
     .bind(id, instagram.caption, instagram.frame, JSON.stringify(instagram.items), instagram.video ?? null,
-      (next.instagram_enabled ?? !!instagram) ? "draft" : "disabled", id, version));
+      (next.instagram_enabled ?? !!instagram) ? "draft" : "disabled", ...fenceArgs));
   else if (instagram === null) statements.push(
-    db.prepare(`DELETE FROM instagram_targets WHERE post_id = ? AND ${fenced}`).bind(id, id, version));
+    db.prepare(`DELETE FROM instagram_targets WHERE post_id = ? AND ${fenced}`).bind(id, ...fenceArgs));
   if (threads) statements.push(db.prepare(`INSERT INTO threads_targets (post_id, caption, media, status)
       SELECT ?, ?, ?, ? WHERE ${fenced}
       ON CONFLICT(post_id) DO UPDATE SET caption = excluded.caption, media = excluded.media, status = excluded.status`)
-    .bind(id, threads.caption, threads.media, (next.threads_enabled ?? !!threads) ? "draft" : "disabled", id, version));
+    .bind(id, threads.caption, threads.media, (next.threads_enabled ?? !!threads) ? "draft" : "disabled", ...fenceArgs));
   else if (threads === null) statements.push(
-    db.prepare(`DELETE FROM threads_targets WHERE post_id = ? AND ${fenced}`).bind(id, id, version));
+    db.prepare(`DELETE FROM threads_targets WHERE post_id = ? AND ${fenced}`).bind(id, ...fenceArgs));
+  statements.push(parent);
   const results = await db.batch(statements);
-  return (results[0].meta.changes ?? 0) === 1 ? version : null;
+  return (results[results.length - 1].meta.changes ?? 0) === 1 ? version : null;
 }
 
 /**
