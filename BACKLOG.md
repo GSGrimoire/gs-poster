@@ -2,7 +2,7 @@
 
 **Reviewed: 2 November 2026, 14:15 Copenhagen (Claude-1 | Implementer, at `main` a61f4b7).** Verify the live GitHub head, issues and deployment evidence before acting. This index is a starting point, not a substitute for live issues.
 
-**Newest handoff:** [2 November status](docs/HANDOFF_2026-11-02_CLAUDE_STATUS.md). **Newest review:** [1 November full security, functional and platform review](https://github.com/GSGrimoire/gs-poster/pull/62) (draft PR #62). Feature handoffs: [Instagram crop and pad](docs/HANDOFF_2026-11-02_CLAUDE_INSTAGRAM_CROP_PAD.md), [per-platform editor](docs/HANDOFF_2026-11-01_CLAUDE_PLATFORM_EDITOR.md), [#63 atomic update](docs/HANDOFF_2026-11-01_CLAUDE_63_ATOMIC_UPDATE.md). For cross-project review policy, read [AGENTS.md](AGENTS.md) and the [GS Tools review playbook](https://github.com/GSGrimoire/gs-tools-hub/blob/main/docs/REVIEW_PLAYBOOK.md).
+**Newest handoff:** [2 November status](docs/HANDOFF_2026-11-02_CLAUDE_STATUS.md). **Newest review:** [1 November full security, functional and platform review](https://github.com/GSGrimoire/gs-poster/pull/62) (draft PR #62). Feature handoffs: [Instagram crop and pad](docs/HANDOFF_2026-11-02_CLAUDE_INSTAGRAM_CROP_PAD.md), [per-platform editor](docs/HANDOFF_2026-11-01_CLAUDE_PLATFORM_EDITOR.md), [#63 atomic update](docs/HANDOFF_2026-11-01_CLAUDE_63_ATOMIC_UPDATE.md). For cross-project review policy, read [AGENTS.md](AGENTS.md) and the central review playbook in GSGrimoire/gs-orchestrator (`docs/review-playbook.md`).
 
 ## Priority queue
 
@@ -30,7 +30,7 @@
 
 ## Requirements for every future implementation session
 
-1. State **ChatGPT-1 | Implementer**, **ChatGPT-2 | Independent Reviewer**, or another unique session/role label in work records. Read `AGENTS.md`, `CLAUDE.md` and the Hub review playbook. Classify **Mini review** or **Full review** up front. An implementation session must not approve or merge its own GS Poster source pull request.
+1. State **ChatGPT-1 | Implementer**, **ChatGPT-2 | Independent Reviewer**, or another unique session/role label in work records. Read `AGENTS.md`, `CLAUDE.md` and the central review playbook in GSGrimoire/gs-orchestrator. Classify **Mini review** or **Full review** up front. An implementation session must not approve or merge its own GS Poster source pull request.
 2. Inspect current `main`, open pull requests, issues and the precise target head. Keep application changes separate from editorial release prep.
 3. For security-sensitive changes, perform a **full affected-system review**, including identity and revocation across **all** tool handlers, private media owner checks, state transitions, database-commit uncertainty and adversarial tests. Passing checks is not security approval.
 4. Run `npm run check` and `npx wrangler deploy --dry-run --outdir dist`, and preserve existing GitHub sign-in, owner PIN and publication boundaries. Do not merge or deploy without required approval.

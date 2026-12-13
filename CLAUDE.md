@@ -24,7 +24,7 @@ The point of this repo is that Claude drafts and Gus approves. Keep it that way.
 
 ## Review-depth and named-session entry point
 
-Read [AGENTS.md](AGENTS.md) before beginning an implementation or review. It links the shared GS Tools Hub [review playbook](https://github.com/GSGrimoire/gs-tools-hub/blob/main/docs/REVIEW_PLAYBOOK.md) and defines **Mini review** versus **Full review**. GS Poster changes to authentication, all editor/tool access, private media, external file transfer, storage integrity or failure recovery, approval or publishing are **Full reviews**, even for small code diffs. Inspect every affected entry point and failure state, not only the changed function. Use **ChatGPT-1 | Implementer** and **ChatGPT-2 | Independent Reviewer** (or unique role-named sessions) in pull-request handoffs; labels do not supply separate GitHub identities or formal self-approval. The hard rules above still apply.
+Read [AGENTS.md](AGENTS.md) before beginning an implementation or review. It links the central rules in GSGrimoire/gs-orchestrator (including the review playbook) and defines **Mini review** versus **Full review** for GS Poster. GS Poster changes to authentication, all editor/tool access, private media, external file transfer, storage integrity or failure recovery, approval or publishing are **Full reviews**, even for small code diffs. Inspect every affected entry point and failure state, not only the changed function. Name sessions in handoffs as the central review playbook says; names do not supply separate GitHub identities or formal self-approval. The hard rules above still apply.
 
 ## Review checklist (for ChatGPT before merging)
 1. CI is green (`npm run check` and the bundle dry-run).
