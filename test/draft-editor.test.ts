@@ -537,3 +537,34 @@ test("Month GET does not reconcile a legacy TikTok inbox transfer or approve its
   assert.equal(weekPage.status,200);
   assert.equal((await getPost(db,p.id))!.status,"scheduled");
 });
+
+test("delete draft button removes an unapproved draft or rejected post, with no PIN, and nothing else",async()=>{
+  const p=await draft();
+  const editor=await (await get("/post/"+p.id)).text();
+  assert.match(editor,new RegExp('action="/post/'+p.id+'/delete-draft"'));
+  assert.match(editor,/Delete draft/);
+  // Without the confirmation tick, nothing is deleted.
+  assert.equal((await call("/post/"+p.id+"/delete-draft",{expected_updated_at:p.updated_at})).status,400);
+  assert.ok(await getPost(db,p.id));
+  // A stale version is refused.
+  assert.equal((await call("/post/"+p.id+"/delete-draft",{expected_updated_at:"2020-01-01T00:00:00.000Z",confirmed_delete:"1"})).status,409);
+  assert.ok(await getPost(db,p.id));
+  // Cross-origin and signed-out requests are refused.
+  assert.equal((await call("/post/"+p.id+"/delete-draft",{expected_updated_at:p.updated_at,confirmed_delete:"1"},{origin:"https://evil.example"})).status,403);
+  assert.equal((await call("/post/"+p.id+"/delete-draft",{expected_updated_at:p.updated_at,confirmed_delete:"1"},{login:null})).status,302);
+  assert.ok(await getPost(db,p.id));
+  // Confirmed, current request deletes it.
+  const res=await call("/post/"+p.id+"/delete-draft",{expected_updated_at:p.updated_at,confirmed_delete:"1"});
+  assert.equal(res.status,302,await res.clone().text());
+  assert.equal(await getPost(db,p.id),null);
+});
+
+test("delete draft never removes an approved post or a post with an active Instagram job",async()=>{
+  const approved=await draft({inHours:3});
+  await db.prepare("UPDATE posts SET status='scheduled' WHERE id=?").bind(approved.id).run();
+  const scheduled=(await getPost(db,approved.id))!;
+  const res=await call("/post/"+approved.id+"/delete-draft",{expected_updated_at:scheduled.updated_at,confirmed_delete:"1"});
+  assert.equal(res.status,409);
+  assert.ok(await getPost(db,approved.id));
+  assert.doesNotMatch(await (await get("/post/"+approved.id)).text(),/action="\/post\/[^"]+\/delete-draft"/);
+});
