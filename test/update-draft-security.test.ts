@@ -4,7 +4,7 @@ import {handleUpdateDraft} from "../src/mcp.ts";
 import type {Env} from "../src/env.ts";
 
 const owned="upload://"+"a".repeat(32)+".png";
-function fixture(){
+function fixture(overrides:Record<string,unknown>={}){
   let writes=0,reads=0;
   const post={
     id:"p_test",status:"draft",created_at:new Date().toISOString(),
@@ -16,6 +16,7 @@ function fixture(){
     bs_caption:null,bs_images:null,bs_video:null,bs_patreon:null,
     bs_facebook_enabled:null,bs_status:null,bs_uri:null,bs_cid:null,
     bs_card_uri:null,bs_permalink:null,bs_error:null,
+    ...overrides,
   };
   const db={
     async batch(){return [];},
@@ -59,8 +60,9 @@ function fixture(){
 async function rejected(
   input:Parameters<typeof handleUpdateDraft>[3],
   expected:RegExp,
+  overrides:Record<string,unknown>={},
 ){
-  const state=fixture();
+  const state=fixture(overrides);
   const response=await handleUpdateDraft(state.env,"https://poster.test","Alice",{id:"p_test",...input});
   assert.equal(response.isError,true);
   const result=JSON.parse(response.content[0].text);
@@ -87,4 +89,18 @@ test("update_draft rejects invalid Bluesky images without DB mutation",async()=>
 });
 test("update_draft rejects invalid TikTok gallery images without DB mutation",async()=>{
   await rejected({id:"p_test",tiktok_images:["https://example.invalid/tiktok.png"]},/Not a GitHub file URL/);
+});
+
+test("update_draft enforces the dynamic Facebook photo lead (#140)",async()=>{
+  const images=JSON.stringify(Array.from({length:25},(_,i)=>
+    "https://raw.githubusercontent.com/GSGrimoire/gs-poster/main/media/"+i+".png"));
+  const in34=new Date(Date.now()+34*60_000).toISOString();
+  // 25 photos need 35 minutes: a 34-minute publish_at is refused, unsaved.
+  await rejected({id:"p_test",publish_at:in34},
+    /less than 35 minutes away \(25 Facebook photos need 35 minutes/,{images});
+  // Enabling Facebook on a saved 34-minute schedule revalidates the time
+  // against the photo count even when publish_at is not resent.
+  await rejected({id:"p_test",facebook_enabled:true},
+    /less than 35 minutes away \(25 Facebook photos need 35 minutes/,
+    {images,facebook_enabled:0,scheduled_at:in34});
 });

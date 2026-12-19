@@ -38,7 +38,7 @@ import { fetchVideo } from "./video.ts";
 import { assertFacebookVideoSize } from "./facebook.ts";
 import {
   getFacebookUploadProgress, resumeFailedFacebookUploads, abandonFacebookUpload,
-  markFacebookUploadPosted, BULK_FACEBOOK_THRESHOLD, BULK_SCHEDULE_MIN_LEAD_MS,
+  markFacebookUploadPosted, BULK_FACEBOOK_THRESHOLD,
 } from "./facebook-queue.ts";
 import { approveAndPublish, backToDraft, cancelScheduled, refreshScheduled, rejectPost, retryFailedBluesky, retryFailedFacebook, reschedulePost, editPendingCaptions, restoreCancelledPost, isStuckPublishing, reconcileStuckPublishing } from "./publish.ts";
 import {
@@ -58,8 +58,8 @@ import {
 } from "./session.ts";
 import { isSameOrigin, safeNext } from "./origin.ts";
 import { formatLocal, localToUtc, toLocalInput } from "./time.ts";
-import { APPROVE_MIN_LEAD_MS, checkMessage, checkWhen, mediaLooksPending } from "./validate.ts";
-import { decideReleaseTime, earliestValidTime, EDITOR_BUFFER_MS } from "./schedule.ts";
+import { checkMessage, checkWhen, mediaLooksPending } from "./validate.ts";
+import { decideReleaseTime, earliestValidTime, minLeadFor, EDITOR_BUFFER_MS } from "./schedule.ts";
 import { sendTikTokOnApproval, tiktokReleasePlan } from "./tiktok-release.ts";
 import { renderXCard, xAvailable, X_SHARE_JS } from "./x-share.ts";
 import { renderGroupSuggestions } from "./group-suggestions.ts";
@@ -718,7 +718,7 @@ async function postPage(env: Env, session: Session, id: string, state: PageState
         </div>
         <label for="when">Publish time (${esc(env.TIMEZONE)})</label>
         <input id="when" type="datetime-local" name="when" value="${esc(whenValue)}">
-        <p class="hint">Leave empty to post the moment you approve. Otherwise between 12 minutes and 30 days from now.</p>
+        <p class="hint">Leave empty to post the moment you approve. Otherwise at least ${Math.round(minLeadFor({ facebook: p.facebook_enabled, photos: p.images.length }) / 60000)} minutes from now${p.facebook_enabled && p.images.length ? ` for ${p.images.length} Facebook photos in the upload queue` : ""}, and at most 30 days.</p>
         ${p.images.length > 12 ? `<label><input type="checkbox" name="reviewed_all_images" value="1" required> I reviewed every photo in the full sequence above.</label>` : ""}
         ${mediaLooksPending(p.label, p.release) && !p.images.length && !p.video ? `<label><input type="checkbox" name="publish_without_media" value="1"> This post's name says media is pending, but it has no images or video. Publish without media anyway.</label>` : ""}
         <label for="pin">PIN</label>
@@ -1314,9 +1314,8 @@ async function postAction(req: Request, env: Env, session: Session, id: string, 
       let next: Date;
       try { next = localToUtc(whenRaw, env.TIMEZONE); }
       catch { return postPage(env, session, id, { error: "Invalid date or time." }, 400); }
-      const minLead = current.facebook_enabled && current.images.length > BULK_FACEBOOK_THRESHOLD
-        ? BULK_SCHEDULE_MIN_LEAD_MS : APPROVE_MIN_LEAD_MS;
-      const error = checkWhen(next, new Date(), minLead);
+      const lead = { facebook: current.facebook_enabled, photos: current.images.length };
+      const error = checkWhen(next, new Date(), minLeadFor(lead), lead);
       if (error) return postPage(env, session, id, { error }, 400);
       await reschedulePost(env, id, next, current.updated_at, session.login);
       const returnTo = String(form.get("return_to") || "");

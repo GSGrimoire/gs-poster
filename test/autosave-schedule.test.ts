@@ -58,10 +58,51 @@ async function photoDraft(minutesAhead:number|null,images=2){
 }
 
 // ------------------------------------------------------------ rules
-test("lead times are unchanged: 30 min for Facebook photo posts, 12 otherwise",()=>{
+test("Facebook photo lead grows by batch of eight; 12 min otherwise (#140)",()=>{
   assert.equal(minLeadFor({facebook:true,photos:1}),30*MIN);
+  assert.equal(minLeadFor({facebook:true,photos:24}),30*MIN);
+  assert.equal(minLeadFor({facebook:true,photos:25}),35*MIN);
+  assert.equal(minLeadFor({facebook:true,photos:32}),35*MIN);
+  assert.equal(minLeadFor({facebook:true,photos:33}),40*MIN);
+  assert.equal(minLeadFor({facebook:true,photos:40}),40*MIN);
+  assert.equal(minLeadFor({facebook:true,photos:41}),45*MIN);
+  assert.equal(minLeadFor({facebook:true,photos:56}),50*MIN);
+  assert.equal(minLeadFor({facebook:true,photos:64}),55*MIN);
+  assert.equal(minLeadFor({facebook:true,photos:72}),60*MIN);
+  assert.equal(minLeadFor({facebook:true,photos:73}),65*MIN);
+  assert.equal(minLeadFor({facebook:true,photos:80}),65*MIN);
   assert.equal(minLeadFor({facebook:true,photos:0}),12*MIN);
-  assert.equal(minLeadFor({facebook:false,photos:5}),12*MIN,"Bluesky-only photos do not use the Facebook queue");
+  assert.equal(minLeadFor({facebook:false,photos:80}),12*MIN,"Bluesky-only photos do not use the Facebook queue");
+});
+
+test("worst-case tick alignment: last batch starts 15 min out at minimum lead (#140)",()=>{
+  // Approval just after a five-minute tick: batch k starts lead-5k minutes
+  // before the scheduled time. The last batch must start at least 15
+  // minutes out, leaving 3 minutes to finish before the 12-minute
+  // final-send guard, the margin the old flat 30 minutes gave 24 photos.
+  for(const photos of [1,8,9,16,17,24,25,32,33,40,41,48,49,56,57,64,65,72,73,80]){
+    const lead=minLeadFor({facebook:true,photos})/MIN;
+    const batches=Math.ceil(photos/8);
+    const lastBatchStart=lead-5*batches;
+    assert.ok(lastBatchStart>=15,photos+" photos: last batch starts "+lastBatchStart+" min out");
+    const now=new Date("2026-11-02T14:00:00.000Z");
+    assert.equal(decideReleaseTime(new Date(now.getTime()+lead*MIN),now,{facebook:true,photos},false).ok,true,
+      photos+" photos at exactly the minimum lead");
+    assert.equal(decideReleaseTime(new Date(now.getTime()+(lead-1)*MIN),now,{facebook:true,photos},false).ok,false,
+      photos+" photos one minute inside the minimum lead");
+  }
+});
+
+test("refusal states the required lead for the photo count (#140)",()=>{
+  const now=new Date("2026-11-02T14:00:00.000Z");
+  const refused=decideReleaseTime(new Date(now.getTime()+34*MIN),now,{facebook:true,photos:25},false);
+  assert.equal(refused.ok,false);
+  if(!refused.ok){
+    assert.match(refused.error,/less than 35 minutes away \(25 Facebook photos need 35 minutes/);
+    assert.ok(refused.suggestion!.getTime()-now.getTime()>=35*MIN);
+  }
+  const moved=decideReleaseTime(new Date(now.getTime()+34*MIN),now,{facebook:true,photos:25},true);
+  assert.ok(moved.ok&&moved.when!.getTime()-now.getTime()>=35*MIN,"rollover clears the dynamic lead");
 });
 
 test("earliest valid time is rounded up to five minutes and always clears lead plus buffer",()=>{
