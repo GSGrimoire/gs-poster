@@ -25,6 +25,7 @@ import { INSTAGRAM_BACKGROUNDS, INSTAGRAM_CAPTION_MAX, INSTAGRAM_FRAMES, INSTAGR
   instagramSaveErrors, type InstagramBackground } from "./instagram.ts";
 import { formatLocal, parseWhen } from "./time.ts";
 import { checkMessage, checkWhen, DRAFT_MIN_LEAD_MS, MAX_IMAGES } from "./validate.ts";
+import { minLeadFor, type LeadInput } from "./schedule.ts";
 import { createUpload, getUploadUsage, uploadStatusForOwner } from "./upload.ts";
 import {createChatUploadBatch,checkChatUploadBatch,CHAT_BATCH_MAX_FILES,CHAT_BATCH_CHECK_MAX} from "./chat-media.ts";
 import { GROUP_SUGGESTIONS_DESCRIPTION, groupSuggestionsSchema, normalizeGroupSuggestions } from "./group-suggestions.ts";
@@ -117,11 +118,20 @@ async function checkImages(env: Env, urls: string[]): Promise<string[]> {
   return errors;
 }
 
-function readWhen(env: Env, input: string | null | undefined): { when: Date | null; error?: string } {
+/** Draft lead: the usual 30 minutes, or the dynamic Facebook photo queue
+ * lead when that is longer (issue #140), so a draft cannot be created or
+ * updated into a schedule its photo count could never be approved for. */
+function draftMinLeadMs(lead: LeadInput): number {
+  return Math.max(DRAFT_MIN_LEAD_MS, minLeadFor(lead));
+}
+
+function readWhen(
+  env: Env, input: string | null | undefined, lead: LeadInput,
+): { when: Date | null; error?: string } {
   if (input == null || input === "") return { when: null };
   try {
     const when = parseWhen(input, env.TIMEZONE);
-    const err = checkWhen(when, new Date(), DRAFT_MIN_LEAD_MS);
+    const err = checkWhen(when, new Date(), draftMinLeadMs(lead), lead);
     return err ? { when, error: err } : { when };
   } catch (e) {
     return { when: null, error: e instanceof Error ? e.message : String(e) };
@@ -165,7 +175,7 @@ const updateDraftSchema = z.object({
         tiktok_video:z.string().nullable().optional().describe("Independent TikTok video or null."),
         video: z.string().nullable().optional().describe("Facebook MP4 reference, or null to clear it."),
         link: z.string().url().nullable().optional(),
-        publish_at: z.string().nullable().optional(),
+        publish_at: z.string().nullable().optional().describe("When to publish. Copenhagen time or ISO 8601 with offset. At least 30 minutes ahead; large Facebook photo posts need more for the upload queue (30 minutes up to 24 photos, then five more minutes per batch of eight, 65 minutes at 73-80 photos), at most 30 days ahead. Null posts on approval."),
         label: z.string().max(120).optional(),
         release: z.string().max(120).optional(),
         group_suggestions: groupSuggestionsSchema.nullable().optional().describe(GROUP_SUGGESTIONS_DESCRIPTION+" Omit to keep the saved suggestions; null removes them."),
@@ -206,10 +216,19 @@ export async function handleUpdateDraft(
       const nextMessage = message ?? cur.message;
       const nextImages = images ?? cur.images;
       const nextVideo = video === undefined ? cur.video : video;
-      const time = publish_at === undefined ? { when: cur.scheduled_at ? new Date(cur.scheduled_at) : null } : readWhen(env, publish_at);
+      const fbNext = facebook_enabled ?? cur.facebook_enabled;
+      const lead = { facebook: fbNext, photos: nextImages.length };
+      const time: { when: Date | null; error?: string } = publish_at === undefined
+        ? { when: cur.scheduled_at ? new Date(cur.scheduled_at) : null }
+        : readWhen(env, publish_at, lead);
+      // Changing the photo count or Facebook target can make the saved time
+      // too close for the queue even when publish_at itself is not resent.
+      if (publish_at === undefined && (images !== undefined || facebook_enabled !== undefined) && time.when) {
+        const err = checkWhen(time.when, new Date(), draftMinLeadMs(lead), lead);
+        if (err) time.error = err;
+      }
       const blueskyOn = bluesky === undefined ? !!cur.bluesky : bluesky !== null;
       const bsNext: BlueskyDraft | null = bluesky == null ? (cur.bluesky ?? cur.bluesky_paused ?? null) : bluesky;
-      const fbNext = facebook_enabled ?? cur.facebook_enabled;
       const checks=fbNext?checkMessage(nextMessage,{hasImages:nextImages.length>0||!!nextVideo}):
         cur.tiktok_enabled?checkMessage(tiktok_caption??cur.tiktok_caption??nextMessage,{
           hasImages:(tiktok_images??cur.tiktok_images??nextImages).length>0||!!(tiktok_video??cur.tiktok_video??nextVideo)
@@ -453,7 +472,7 @@ const toolDefinitions = {
       tiktok_video:z.string().optional().describe("Independent TikTok MP4; cannot combine with TikTok images."),
       video: z.string().optional().describe("Facebook MP4 GitHub URL or private upload:// reference (50 MB maximum). Cannot be combined with Facebook images."),
       link: z.string().url().optional().describe("Optional link preview. Only used when the post has no images."),
-      publish_at: z.string().optional().describe("When to publish. Copenhagen time (2026-10-16T19:00) or ISO 8601 with offset. 30 minutes to 30 days ahead."),
+      publish_at: z.string().optional().describe("When to publish. Copenhagen time (2026-10-16T19:00) or ISO 8601 with offset. At least 30 minutes ahead; large Facebook photo posts need more for the upload queue (30 minutes up to 24 photos, then five more minutes per batch of eight, 65 minutes at 73-80 photos), at most 30 days ahead."),
       label: z.string().max(120).optional().describe('Short name shown to Gus, e.g. "Day 1 creature reveal".'),
       release: z.string().max(120).optional().describe('Which product or release this belongs to, e.g. "Corvane Reckoning".'),
       group_suggestions: groupSuggestionsSchema.optional().describe(GROUP_SUGGESTIONS_DESCRIPTION),
@@ -643,7 +662,7 @@ export function buildServer(env: Env, origin: string): McpServer {
         tiktok_enabled?checkMessage(tiktok_caption??message,{
           hasImages:(tiktok_images??images).length>0||!!(tiktok_video??video)
         }):{errors:[],warnings:[]};
-      const time = readWhen(env, publish_at);
+      const time = readWhen(env, publish_at, { facebook: facebook_enabled, photos: images.length });
       const imgErrors = await checkImages(env, images);
       const bsHouse = bluesky ? checkMessage(bluesky.caption, { hasImages: bluesky.images.length > 0 }) : null;
       const bsErrors = bluesky ? [...checkBluesky(bluesky), ...bsHouse!.errors, ...(await checkImages(env, bluesky.images.map((i) => i.url)))] : [];

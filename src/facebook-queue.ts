@@ -10,7 +10,7 @@ import type { Env } from "./env.ts";
 import { audit, getPost, updatePost } from "./db.ts";
 import { createFeedPost, getPostInfo, uploadUnpublishedPhoto } from "./facebook.ts";
 import { fetchImage } from "./media.ts";
-import { nextFacebookImageBatch } from "./validate.ts";
+import { FACEBOOK_FINAL_SEND_GUARD_MS, nextFacebookImageBatch } from "./validate.ts";
 
 /**
  * Facebook posts with MORE than this many photos are queued and posted by cron.
@@ -20,7 +20,6 @@ import { nextFacebookImageBatch } from "./validate.ts";
  * and keeps the one-way `sending` barrier, so nothing here weakens approval.
  */
 export const BULK_FACEBOOK_THRESHOLD = 0;
-export const BULK_SCHEDULE_MIN_LEAD_MS = 30 * 60 * 1000;
 
 
 interface Job {
@@ -134,8 +133,10 @@ export async function processFacebookUploadBatch(env: Env): Promise<void> {
       return;
     }
     // A queue can take several minutes to upload 80 photos. Facebook requires
-    // at least ten minutes between this final send and the scheduled time.
-    if (scheduledUnix !== undefined && scheduledUnix * 1000 - Date.now() < 12 * 60_000) {
+    // at least ten minutes between this final send and the scheduled time;
+    // the approval lead (facebookPhotoMinLeadMs) is sized so the last batch
+    // finishes before this 12-minute guard at the five-minute cron interval.
+    if (scheduledUnix !== undefined && scheduledUnix * 1000 - Date.now() < FACEBOOK_FINAL_SEND_GUARD_MS) {
       throw new Error("Scheduled time became too close during photo uploads. Final Facebook send was not attempted; abandon this job and create a new draft.");
     }
     // The send barrier is deliberately not automatically retried: a lost Meta

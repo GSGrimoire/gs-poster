@@ -30,6 +30,33 @@ export const APPROVE_MIN_LEAD_MS = 12 * 60 * 1000;
 /** At draft time, leave Gus room to get round to approving. */
 export const DRAFT_MIN_LEAD_MS = 30 * 60 * 1000;
 
+/** The Facebook photo queue runs on the five-minute cron (issue #140). */
+export const FACEBOOK_QUEUE_TICK_MS = 5 * 60 * 1000;
+/** The final Graph send is refused inside this window (facebook-queue.ts). */
+export const FACEBOOK_FINAL_SEND_GUARD_MS = APPROVE_MIN_LEAD_MS;
+/**
+ * Minimum approval lead for a scheduled Facebook photo post, by photo count.
+ *
+ * One batch of eight uploads per five-minute tick. Approval can land just
+ * after a tick, so batch k starts about (lead - 5k) minutes before the
+ * scheduled time; the last batch must still finish before the 12-minute
+ * final-send guard. The formula keeps the margin the old flat 30 minutes
+ * gave a 24-photo post (last batch starts 15 minutes out, 3 minutes to
+ * finish) and adds one tick per additional batch: 30 minutes up to 24
+ * photos, then 35/40/45/50/55/60/65 minutes up to the 80-photo maximum.
+ * It assumes this job gets a batch on every tick and no batch fails: a
+ * failed batch is never retried automatically (manual PIN resume only),
+ * so no finite lead can cover that case.
+ */
+export function facebookPhotoMinLeadMs(photos: number): number {
+  if (!Number.isFinite(photos) || photos <= 0) return DRAFT_MIN_LEAD_MS;
+  const batches = Math.ceil(photos / FACEBOOK_IMAGE_BATCH_SIZE);
+  return Math.max(
+    DRAFT_MIN_LEAD_MS,
+    FACEBOOK_FINAL_SEND_GUARD_MS + 3 * 60 * 1000 + batches * FACEBOOK_QUEUE_TICK_MS,
+  );
+}
+
 const PRICE = /[$€£]\s?\d|\b\d+(?:[.,]\d+)?\s?(?:kr\.?|dkk|usd|eur|dollars?|kroner)(?![a-z])/i;
 const TOOL_NAMES = /\b(suno|midjourney)\b/i;
 const RETIRED_TIERS = /\b(wanderer|grand archivist)\b/i;
@@ -66,12 +93,18 @@ export function checkMessage(message: string, opts: { hasImages: boolean }): Che
  * Check a planned publish time. `null` means "post as soon as Gus approves".
  * Returns an error message, or null when the time is fine.
  */
-export function checkWhen(when: Date | null, now: Date, minLeadMs: number): string | null {
+export function checkWhen(
+  when: Date | null, now: Date, minLeadMs: number,
+  context?: { facebook: boolean; photos: number },
+): string | null {
   if (!when) return null;
   const lead = when.getTime() - now.getTime();
   if (lead < minLeadMs) {
     const mins = Math.round(minLeadMs / 60000);
-    return `The publish time is less than ${mins} minutes away. Pick a later time, or leave it empty to post on approval.`;
+    const photoNote = context?.facebook && context.photos
+      ? ` (${context.photos} Facebook photos need ${mins} minutes for the upload queue)`
+      : "";
+    return `The publish time is less than ${mins} minutes away${photoNote}. Pick a later time, or leave it empty to post on approval.`;
   }
   if (lead > FB_MAX_LEAD_MS) return "Facebook only schedules up to 30 days ahead.";
   return null;

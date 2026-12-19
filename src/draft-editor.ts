@@ -16,6 +16,7 @@ import type { TikTokReleasePlan } from "./tiktok-release.ts";
 import type { InstagramPlan } from "./instagram-publish.ts";
 import type { ThreadsPlan } from "./threads-publish.ts";
 import { parseGitHubUrl } from "./media.ts";
+import { minLeadFor } from "./schedule.ts";
 import { renderGroupSuggestions } from "./group-suggestions.ts";
 import { countHashtags, defaultItem, INSTAGRAM_BACKGROUNDS, INSTAGRAM_CAPTION_MAX, INSTAGRAM_FRAMES, INSTAGRAM_MAX_ITEMS,
   INSTAGRAM_MAX_ZOOM, INSTAGRAM_PLAN_JS, instagramSaveErrors, readInstagramItems,
@@ -832,7 +833,7 @@ export function renderDraftEditor(v: EditorView): string {
       <label for="ed-release">Release or collection</label>
       <input id="ed-release" type="text" name="release" maxlength="120" value="${esc(p.release ?? "")}">
       <div class="help-heading"><label for="ed-when">Publish time (${esc(v.tz)})</label>
-        ${helpTip("Choosing publish time", "Post now leaves the time empty. Earliest valid time gives you about ten minutes to edit before approval. Schedule at least 12 minutes ahead, or 30 for Facebook photo posts in the upload queue.", "ed-time-hint")}</div>
+        ${helpTip("Choosing publish time", `Post now leaves the time empty. Earliest valid time gives you about ten minutes to edit before approval. Schedule at least ${Math.round(minLeadFor({ facebook: p.facebook_enabled, photos: p.images.length }) / 60000)} minutes ahead${p.facebook_enabled && p.images.length ? ` for ${p.images.length} Facebook photos in the upload queue (30 minutes up to 24 photos, then five more minutes per batch of eight)` : ""}.`, "ed-time-hint")}</div>
       <div class="time-row">
         <input id="ed-when" type="datetime-local" name="when" value="${esc(when)}">
         <button type="button" id="ed-now">Post now</button>
