@@ -2,7 +2,7 @@
  * Existing media is read from the same private store as Facebook/Bluesky.
  */
 import type {Env} from "./env.ts";
-import {getPost,audit,tiktokMedia} from "./db.ts";
+import {getPost,audit,tiktokMedia,TIKTOK_INBOX_TRANSFERS_DDL} from "./db.ts";
 import {fetchVideo,INITIAL_VIDEO_MAX_BYTES} from "./video.ts";
 import {tiktokAccessToken,tiktokConnection} from "./tiktok.ts";
 import {ensureTikTokMediaSchema} from "./tiktok-media.ts";
@@ -171,11 +171,7 @@ export function allowedTikTokUploadUrl(value:string):boolean {
   }catch{return false;}
 }
 export async function ensureTikTokInboxSchema(db:D1Database):Promise<void> {
-  await db.prepare(
-    "CREATE TABLE IF NOT EXISTS tiktok_inbox_transfers "+
-    "(post_id TEXT PRIMARY KEY,status TEXT NOT NULL,publish_id TEXT,media_ref TEXT NOT NULL,"+
-    "created_at TEXT NOT NULL,updated_at TEXT NOT NULL,sent_by TEXT NOT NULL,error TEXT,remote_status TEXT)"
-  ).run();
+  await db.prepare(TIKTOK_INBOX_TRANSFERS_DDL).run();
   const columns=await db.prepare("PRAGMA table_info(tiktok_inbox_transfers)").all<{name:string}>();
   for(const [col,definition] of [["post_mode","TEXT NOT NULL DEFAULT 'MEDIA_UPLOAD'"],["media_type","TEXT NOT NULL DEFAULT 'VIDEO'"],["post_version","TEXT"],["failure_code","TEXT"]]) {
     if(!columns.results.some(x=>x.name===col)) {

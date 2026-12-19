@@ -140,6 +140,13 @@ export const THREADS_JOBS_DDL = `CREATE TABLE IF NOT EXISTS threads_jobs (
   processing_since TEXT, media_id TEXT, permalink TEXT, error TEXT, ambiguous INTEGER NOT NULL DEFAULT 0,
   lease_until TEXT, created_by TEXT NOT NULL, updated_at TEXT NOT NULL,
   account_id TEXT NOT NULL, account_username TEXT NOT NULL DEFAULT '', generation TEXT NOT NULL DEFAULT '')`;
+/** TikTok inbox transfers (tiktok-inbox.ts), defined here so post deletion
+ * can guard against orphaning a transfer record in the same statement.
+ * ensureTikTokInboxSchema adds the later columns on top of this base. */
+export const TIKTOK_INBOX_TRANSFERS_DDL = `CREATE TABLE IF NOT EXISTS tiktok_inbox_transfers (
+  post_id TEXT PRIMARY KEY, status TEXT NOT NULL, publish_id TEXT, media_ref TEXT NOT NULL,
+  created_at TEXT NOT NULL, updated_at TEXT NOT NULL, sent_by TEXT NOT NULL, error TEXT,
+  remote_status TEXT)`;
 /** Job states that are under way: their time and their post are fixed. */
 const IG_STARTED = "('preparing','processing','sending')";
 /** An approved Instagram job that may still publish (or whose result is unclear):
@@ -219,6 +226,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     )`),
     db.prepare(INSTAGRAM_JOBS_DDL),
     db.prepare(THREADS_JOBS_DDL),
+    db.prepare(TIKTOK_INBOX_TRANSFERS_DDL),
     // Threads editing data; 'draft' means selected, 'disabled' keeps it paused.
     db.prepare(`CREATE TABLE IF NOT EXISTS threads_targets (
       post_id TEXT PRIMARY KEY,
@@ -901,20 +909,44 @@ export async function claimForPublish(db: D1Database, id: string, input: Approva
   return (results[1].meta.changes ?? 0) === 1;
 }
 
-export async function deletePost(db: D1Database, id: string, onlyIfStatus: PostStatus[]): Promise<boolean> {
+/**
+ * Delete an unapproved draft/rejected post in one atomic statement.
+ * Every guard lives in the DELETE itself, so no concurrent change can slip
+ * between a caller's check and the removal:
+ * - status must still be one of onlyIfStatus and approved_at must be NULL
+ *   (an approved post is never deleted here, whatever its status says);
+ * - when expectedUpdatedAt is given, the row must still be that exact
+ *   version (the web editor's fence; MCP delete_draft passes none);
+ * - a PIN-approved Instagram or Threads job (waiting, under way, unclear or
+ *   published) keeps its post; only the owner's PIN-gated cancel releases it;
+ * - a TikTok inbox transfer keeps its post unless TikTok definitively sent
+ *   nothing: status 'rejected' (TikTok refused, no publish ID) or 'cleared'
+ *   (owner checked TikTok and cleared it with the PIN), both with no
+ *   publish_id. Every other state — transferring, processing, inbox_ready,
+ *   transfer_complete, published_by_creator, failed, needs_review — is a
+ *   record that media may already be on TikTok, and deleting the post would
+ *   erase the only local evidence and invite a duplicate re-send.
+ */
+export async function deletePost(
+  db: D1Database, id: string, onlyIfStatus: PostStatus[], expectedUpdatedAt?: string,
+): Promise<boolean> {
   await ensureSchema(db);
-  // A PIN-approved Instagram or Threads job (waiting, under way, unclear or published)
-  // keeps its post. Only the owner's PIN-gated cancel releases it.
   const res = await db
     .prepare(`DELETE FROM posts WHERE id = ? AND status IN (${onlyIfStatus.map(() => "?").join(", ")})
+      AND approved_at IS NULL
+      ${expectedUpdatedAt !== undefined ? "AND updated_at = ?" : ""}
       AND NOT EXISTS (SELECT 1 FROM instagram_jobs j WHERE j.post_id = posts.id AND j.status <> 'cancelled')
-      AND NOT EXISTS (SELECT 1 FROM threads_jobs t WHERE t.post_id = posts.id AND t.status <> 'cancelled')`)
-    .bind(id, ...onlyIfStatus)
+      AND NOT EXISTS (SELECT 1 FROM threads_jobs t WHERE t.post_id = posts.id AND t.status <> 'cancelled')
+      AND NOT EXISTS (SELECT 1 FROM tiktok_inbox_transfers tt WHERE tt.post_id = posts.id
+        AND NOT (tt.status IN ('rejected', 'cleared') AND tt.publish_id IS NULL))`)
+    .bind(id, ...onlyIfStatus, ...(expectedUpdatedAt !== undefined ? [expectedUpdatedAt] : []))
     .run();
   if ((res.meta.changes ?? 0) > 0) {
     await db.prepare("DELETE FROM bluesky_targets WHERE post_id = ?").bind(id).run();
     await db.prepare("DELETE FROM instagram_targets WHERE post_id = ?").bind(id).run();
     await db.prepare("DELETE FROM threads_targets WHERE post_id = ?").bind(id).run();
+    // Only a definitively nothing-sent transfer row can remain at this point.
+    await db.prepare("DELETE FROM tiktok_inbox_transfers WHERE post_id = ?").bind(id).run();
     return true;
   }
   return false;

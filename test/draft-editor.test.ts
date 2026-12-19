@@ -537,3 +537,106 @@ test("Month GET does not reconcile a legacy TikTok inbox transfer or approve its
   assert.equal(weekPage.status,200);
   assert.equal((await getPost(db,p.id))!.status,"scheduled");
 });
+
+test("delete draft button removes an unapproved draft or rejected post, with no PIN, and nothing else",async()=>{
+  const p=await draft();
+  const editor=await (await get("/post/"+p.id)).text();
+  assert.match(editor,new RegExp('action="/post/'+p.id+'/delete-draft"'));
+  assert.match(editor,/Delete draft/);
+  // Without the confirmation tick, nothing is deleted.
+  assert.equal((await call("/post/"+p.id+"/delete-draft",{expected_updated_at:p.updated_at})).status,400);
+  assert.ok(await getPost(db,p.id));
+  // A stale version is refused.
+  assert.equal((await call("/post/"+p.id+"/delete-draft",{expected_updated_at:"2020-01-01T00:00:00.000Z",confirmed_delete:"1"})).status,409);
+  assert.ok(await getPost(db,p.id));
+  // Cross-origin and signed-out requests are refused.
+  assert.equal((await call("/post/"+p.id+"/delete-draft",{expected_updated_at:p.updated_at,confirmed_delete:"1"},{origin:"https://evil.example"})).status,403);
+  assert.equal((await call("/post/"+p.id+"/delete-draft",{expected_updated_at:p.updated_at,confirmed_delete:"1"},{login:null})).status,302);
+  assert.ok(await getPost(db,p.id));
+  // Confirmed, current request deletes it.
+  const res=await call("/post/"+p.id+"/delete-draft",{expected_updated_at:p.updated_at,confirmed_delete:"1"});
+  assert.equal(res.status,302,await res.clone().text());
+  assert.equal(await getPost(db,p.id),null);
+});
+
+test("delete draft never removes an approved post or a post with an active Instagram job",async()=>{
+  const approved=await draft({inHours:3});
+  await db.prepare("UPDATE posts SET status='scheduled' WHERE id=?").bind(approved.id).run();
+  const scheduled=(await getPost(db,approved.id))!;
+  const res=await call("/post/"+approved.id+"/delete-draft",{expected_updated_at:scheduled.updated_at,confirmed_delete:"1"});
+  assert.equal(res.status,409);
+  assert.ok(await getPost(db,approved.id));
+  assert.doesNotMatch(await (await get("/post/"+approved.id)).text(),/action="\/post\/[^"]+\/delete-draft"/);
+  // A draft carrying a PIN-approved Instagram job keeps its post too.
+  const ig=await draft();
+  await db.prepare(`INSERT INTO instagram_jobs
+    (post_id,status,kind,due_at,caption,frame,created_by,updated_at)
+    VALUES (?,'scheduled','photo',?,'caption','4:5','test',?)`)
+    .bind(ig.id,new Date(Date.now()+3600e3).toISOString(),ig.updated_at).run();
+  assert.equal((await call("/post/"+ig.id+"/delete-draft",
+    {expected_updated_at:ig.updated_at,confirmed_delete:"1"})).status,409);
+  assert.ok(await getPost(db,ig.id),"Instagram job draft must survive delete");
+  // Same for a Threads job.
+  const th=await draft();
+  await db.prepare(`INSERT INTO threads_jobs
+    (post_id,status,kind,due_at,text,account_id,created_by,updated_at)
+    VALUES (?,'scheduled','text',?,'caption','acct','test',?)`)
+    .bind(th.id,new Date(Date.now()+3600e3).toISOString(),th.updated_at).run();
+  assert.equal((await call("/post/"+th.id+"/delete-draft",
+    {expected_updated_at:th.updated_at,confirmed_delete:"1"})).status,409);
+  assert.ok(await getPost(db,th.id),"Threads job draft must survive delete");
+});
+
+test("delete removes a rejected post, but never one with approved_at set",async()=>{
+  const rejected=await draft();
+  await db.prepare("UPDATE posts SET status='rejected' WHERE id=?").bind(rejected.id).run();
+  const rej=(await getPost(db,rejected.id))!;
+  assert.match(await (await get("/post/"+rejected.id)).text(),/Delete rejected post/);
+  assert.equal((await call("/post/"+rejected.id+"/delete-draft",
+    {expected_updated_at:rej.updated_at,confirmed_delete:"1"})).status,302);
+  assert.equal(await getPost(db,rejected.id),null);
+  // Legacy/approved row still labelled draft: approved_at alone must block,
+  // and the button must not be offered.
+  const legacy=await draft();
+  await db.prepare("UPDATE posts SET approved_at=? WHERE id=?")
+    .bind(new Date().toISOString(),legacy.id).run();
+  const leg=(await getPost(db,legacy.id))!;
+  assert.doesNotMatch(await (await get("/post/"+legacy.id)).text(),
+    new RegExp('action="/post/'+legacy.id+'/delete-draft"'));
+  assert.equal((await call("/post/"+legacy.id+"/delete-draft",
+    {expected_updated_at:leg.updated_at,confirmed_delete:"1"})).status,409);
+  assert.ok(await getPost(db,legacy.id),"approved_at draft must survive delete");
+});
+
+test("delete never erases a TikTok transfer record that may have reached TikTok",async()=>{
+  // Mixed-approval shape: still a draft, approved_at NULL, transfer recorded.
+  for(const status of ["needs_review","failed","inbox_ready","transferring"]){
+    const p=await draft();
+    await db.prepare(`INSERT INTO tiktok_inbox_transfers
+      (post_id,status,publish_id,media_ref,created_at,updated_at,sent_by)
+      VALUES (?,?,NULL,'upload://x.mp4',?,?,'test')`)
+      .bind(p.id,status,p.updated_at,p.updated_at).run();
+    const page=await (await get("/post/"+p.id)).text();
+    assert.doesNotMatch(page,new RegExp('action="/post/'+p.id+'/delete-draft"'),
+      status+" draft must not offer delete");
+    assert.match(page,/cannot be deleted yet: a TikTok transfer/);
+    const res=await call("/post/"+p.id+"/delete-draft",
+      {expected_updated_at:p.updated_at,confirmed_delete:"1"});
+    assert.equal(res.status,409,status+" draft delete must be refused");
+    assert.ok(await getPost(db,p.id),status+" draft must survive delete");
+    assert.ok(await db.prepare("SELECT 1 AS x FROM tiktok_inbox_transfers WHERE post_id=?")
+      .bind(p.id).first(),"transfer record must survive");
+  }
+  // Definitively nothing sent (TikTok refused, no publish ID): delete works
+  // and takes the spent transfer row with it.
+  const p=await draft();
+  await db.prepare(`INSERT INTO tiktok_inbox_transfers
+    (post_id,status,publish_id,media_ref,created_at,updated_at,sent_by)
+    VALUES (?,'rejected',NULL,'upload://x.mp4',?,?,'test')`)
+    .bind(p.id,p.updated_at,p.updated_at).run();
+  assert.equal((await call("/post/"+p.id+"/delete-draft",
+    {expected_updated_at:p.updated_at,confirmed_delete:"1"})).status,302);
+  assert.equal(await getPost(db,p.id),null);
+  assert.equal(await db.prepare("SELECT 1 AS x FROM tiktok_inbox_transfers WHERE post_id=?")
+    .bind(p.id).first(),null);
+});

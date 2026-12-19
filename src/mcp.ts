@@ -9,6 +9,7 @@ import type { Env } from "./env.ts";
 import { missingSecrets } from "./env.ts";
 import { checkInstagram, getInstagramJob, instagramFreezeProblem } from "./instagram-publish.ts";
 import { checkThreads, getThreadsJob, threadsFreezeProblem } from "./threads-publish.ts";
+import { getTikTokInboxTransfer } from "./tiktok-inbox.ts";
 import { audit, createPost, deletePost, getPost, listPosts, saveEditorDraft, type Post, type PostStatus, type BlueskyDraft, THREADS_MEDIA, THREADS_TEXT_MAX } from "./db.ts";
 import { checkPage, listPagePosts } from "./facebook.ts";
 import { checkBluesky } from "./bluesky.ts";
@@ -333,7 +334,10 @@ export async function handleDeleteDraft(env:Env,login:string,id:string){
     if(job&&job.status!=="cancelled")return fail("Not deleted: Gus approved this post for Instagram. Only he can stop that, with his PIN, in the Instagram card on the review site.");
     const th=await getThreadsJob(env.DB,id).catch(()=>null);
     if(th&&th.status!=="cancelled")return fail("Not deleted: Gus approved this post for Threads. Only he can stop that, with his PIN, in the Threads card on the review site.");
-    return fail("Not deleted: no draft or rejected post with that id.");
+    const tt=await getTikTokInboxTransfer(env.DB,id).catch(()=>null);
+    if(tt&&!((tt.status==="rejected"||tt.status==="cleared")&&!tt.publish_id))
+      return fail("Not deleted: a TikTok transfer for this post is recorded as "+tt.status+", so the media may already be in Gus's TikTok inbox. Only Gus can resolve that, in the TikTok card on the review site.");
+    return fail("Not deleted: no unapproved draft or rejected post with that id.");
   }
   await audit(env.DB,actor(),"deleted",id);
   return ok({deleted:id});

@@ -4,7 +4,7 @@
  */
 import { AuthorizationError, CimdFetchError } from "@cloudflare/workers-oauth-provider";
 import { allowedLogins, missingSecrets, type Env } from "./env.ts";
-import { audit, attachDraftImage, markXOpened, attachDraftVideo, createPost, getPost, saveEditorDraft, listPosts, listCalendarPosts, MONTH_CALENDAR_PAGE_SIZE, pinLocked, recordPinFailure, type BlueskyDraft, type Post, tiktokMedia } from "./db.ts";
+import { audit, attachDraftImage, markXOpened, attachDraftVideo, createPost, deletePost, getPost, saveEditorDraft, listPosts, listCalendarPosts, MONTH_CALENDAR_PAGE_SIZE, pinLocked, recordPinFailure, type BlueskyDraft, type Post, tiktokMedia } from "./db.ts";
 import { markTikTokInboxApproved, markTikTokCreatorPublished, reopenTikTokInboxDraft, reconcileOldTikTokInboxDrafts, searchPosts, searchActivity, normalizedSearch, getTikTokHistoryState, type HistoryPost, type Paged, type TikTokHistoryState } from "./history.ts";
 import { checkBluesky } from "./bluesky.ts";
 import { actionWarning, esc, helpTip, html, page } from "./html.ts";
@@ -163,7 +163,7 @@ export async function handleWeb(req: Request, env: Env): Promise<Response> {
 
   const ttOptions=/^\/post\/(p_[a-z0-9]+)\/tiktok-options$/.exec(path);
   if(ttOptions && req.method==="GET") return tiktokOptionsPage(env,session,ttOptions[1]);
-  const m = /^\/post\/(p_[a-z0-9]+)(?:\/(save|approve|reject|cancel|redraft|return-to-drafts|retry-bluesky|retry-facebook|resume-facebook|abandon-facebook|reconcile-facebook|reconcile-stuck|reschedule|edit-caption|restore-cancelled|tiktok-upload|tiktok-status|tiktok-send|tiktok-clear|tiktok-redraft|instagram-cancel|instagram-retry|instagram-close|threads-cancel|threads-retry|threads-close|x-opened))?$/.exec(path);
+  const m = /^\/post\/(p_[a-z0-9]+)(?:\/(save|approve|reject|cancel|redraft|delete-draft|return-to-drafts|retry-bluesky|retry-facebook|resume-facebook|abandon-facebook|reconcile-facebook|reconcile-stuck|reschedule|edit-caption|restore-cancelled|tiktok-upload|tiktok-status|tiktok-send|tiktok-clear|tiktok-redraft|instagram-cancel|instagram-retry|instagram-close|threads-cancel|threads-retry|threads-close|x-opened))?$/.exec(path);
   if (m) {
     const [, id, action] = m;
     if (!action && req.method === "GET") return postPage(env, session, id, {});
@@ -646,6 +646,22 @@ async function postPage(env: Env, session: Session, id: string, state: PageState
       <input id="tiktok-redraft-pin" name="pin" type="password" required>
       <button type="submit">Move TikTok post back to drafts</button></form>`;
   }
+  if ((p.status === "draft" || p.status === "rejected") && !p.approved_at) {
+    // A TikTok transfer that may have reached TikTok keeps its post: the
+    // transfer record is the only local evidence. Only a definitively
+    // nothing-sent attempt (rejected/cleared, no publish ID) allows delete.
+    const ttBlocking = !!tiktokTransfer &&
+      !((tiktokTransfer.status === "rejected" || tiktokTransfer.status === "cleared") && !tiktokTransfer.publish_id);
+    if (ttBlocking) {
+      actions += `<div class="card"><p>This ${p.status === "rejected" ? "rejected post" : "draft"} cannot be deleted yet: a TikTok transfer for it is recorded as <strong>${esc(tiktokTransfer!.status.replaceAll("_", " "))}</strong>, so the media may already be in your TikTok inbox. Resolve it in the TikTok card above first (check TikTok, and clear or finish the attempt there); deleting now would erase the only record of that send.</p></div>`;
+    } else {
+      actions += `<form method="post" action="/post/${p.id}/delete-draft" class="card">${hidden}
+      <p>Deleting removes this ${p.status === "rejected" ? "rejected post" : "draft"} from GS Poster. Nothing is sent anywhere. It cannot be undone.</p>
+      <label><input type="checkbox" name="confirmed_delete" value="1" required> I want to delete this ${p.status === "rejected" ? "rejected post" : "draft"}.</label>
+      <div class="row"><button class="danger">Delete ${p.status === "rejected" ? "rejected post" : "draft"}</button></div></form>`;
+    }
+  }
+
   // Unapproved drafts get the one-page editor; the TikTok card goes in its rail.
   if (["draft", "rejected"].includes(p.status) && !p.approved_at) {
     const timeCheck = decideReleaseTime(p.scheduled_at ? new Date(p.scheduled_at) : null, new Date(),
@@ -1067,6 +1083,29 @@ async function postAction(req: Request, env: Env, session: Session, id: string, 
   // "Move back to drafts" makes an unapproved draft that still needs a fresh
   // PIN approval. Session, same-origin, CSRF, the "I checked Facebook"
   // confirmation and the version fence still apply.
+  // Deleting an unapproved draft or rejected post sends nothing and needs no PIN
+  // (Gus's decision, 19 Dec 2026; recorded in CLAUDE.md). deletePost re-checks
+  // every guard atomically in the DELETE: still draft/rejected, approved_at
+  // NULL, exact version, no live Instagram/Threads job and no TikTok transfer
+  // that may have reached TikTok — so the PIN-gated cancel/clear paths stay
+  // the only way to release those. Session, same-origin and CSRF above still
+  // apply, and the explicit confirmation guards against deleting the wrong copy.
+  if (action === "delete-draft") {
+    if (form.get("confirmed_delete") !== "1") {
+      return postPage(env, session, id, { error: "Tick the box to confirm you want to delete this draft. It cannot be undone." }, 400);
+    }
+    const current = await getPost(env.DB, id);
+    if (!current) return postPage(env, session, id, { error: "This post no longer exists." }, 404);
+    if (current.updated_at !== String(form.get("expected_updated_at") || "")) {
+      return postPage(env, session, id, { error: "This post changed since you opened it. Reload and check before deleting." }, 409);
+    }
+    const deleted = await deletePost(env.DB, id, ["draft", "rejected"], current.updated_at);
+    if (!deleted) {
+      return postPage(env, session, id, { error: "Not deleted: the post is no longer an unapproved draft or rejected post, an Instagram or Threads job is still active, or a TikTok transfer for it may already have reached TikTok. Reload and check the TikTok, Instagram and Threads cards." }, 409);
+    }
+    await audit(env.DB, session.login, "deleted", id, "web").catch(() => undefined);
+    return redirect("/");
+  }
   if (action === "reconcile-stuck" || action === "redraft") {
     if (form.get("confirmed_no_facebook") !== "1") {
       return postPage(env, session, id, { error: "Confirm you checked Facebook for an existing post before recovering." }, 400);
