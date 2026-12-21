@@ -548,6 +548,8 @@ async function newDraftPage(req: Request,env:Env,session:Session):Promise<Respon
 
 interface PageState {
   error?: string;
+  /** Refusal shown inside the delete card itself, where the button is. */
+  deleteError?: string;
   notice?: string;
   message?: string;
   when?: string;
@@ -652,13 +654,27 @@ async function postPage(env: Env, session: Session, id: string, state: PageState
     // nothing-sent attempt (rejected/cleared, no publish ID) allows delete.
     const ttBlocking = !!tiktokTransfer &&
       !((tiktokTransfer.status === "rejected" || tiktokTransfer.status === "cleared") && !tiktokTransfer.publish_id);
+    // deletePost also refuses while any Instagram/Threads job row exists
+    // that is not cancelled (finished and failed rows included). Offer no
+    // doomed button for those either; explain instead, like TikTok above.
+    const jobBlocking = [
+      igJob && igJob.status !== "cancelled" ? `an Instagram job recorded as <strong>${esc(igJob.status.replaceAll("_", " "))}</strong>` : "",
+      thJob && thJob.status !== "cancelled" ? `a Threads job recorded as <strong>${esc(thJob.status.replaceAll("_", " "))}</strong>` : "",
+    ].filter(Boolean).join(" and ");
     if (ttBlocking) {
-      actions += `<div class="card"><p>This ${p.status === "rejected" ? "rejected post" : "draft"} cannot be deleted yet: a TikTok transfer for it is recorded as <strong>${esc(tiktokTransfer!.status.replaceAll("_", " "))}</strong>, so the media may already be in your TikTok inbox. Resolve it in the TikTok card above first (check TikTok, and clear or finish the attempt there); deleting now would erase the only record of that send.</p></div>`;
+      actions += `<div class="card" id="delete-draft">${state.deleteError ? `<p class="notice err" role="alert">${esc(state.deleteError)}</p>` : ""}<p>This ${p.status === "rejected" ? "rejected post" : "draft"} cannot be deleted yet: a TikTok transfer for it is recorded as <strong>${esc(tiktokTransfer!.status.replaceAll("_", " "))}</strong>, so the media may already be in your TikTok inbox. Resolve it in the TikTok card above first (check TikTok, and clear or finish the attempt there); deleting now would erase the only record of that send.</p></div>`;
+    } else if (jobBlocking) {
+      actions += `<div class="card" id="delete-draft">${state.deleteError ? `<p class="notice err" role="alert">${esc(state.deleteError)}</p>` : ""}<p>This ${p.status === "rejected" ? "rejected post" : "draft"} cannot be deleted yet: it has ${jobBlocking}, so deleting would erase the record of that send. Resolve it in the Instagram or Threads card above first (cancel it there if it has not published).</p></div>`;
     } else {
-      actions += `<form method="post" action="/post/${p.id}/delete-draft" class="card">${hidden}
+      // No `required` on the tick: an unticked click must reach the server
+      // and come back with the explanation inside this card, not vanish
+      // into browser validation. The #delete-draft fragment brings the
+      // card back into view on the refusal response.
+      actions += `<form method="post" action="/post/${p.id}/delete-draft#delete-draft" class="card" id="delete-draft">${hidden}
+      ${state.deleteError ? `<p class="notice err" role="alert">${esc(state.deleteError)}</p>` : ""}
       <p>Deleting removes this ${p.status === "rejected" ? "rejected post" : "draft"} from GS Poster. Nothing is sent anywhere. It cannot be undone.</p>
-      <label><input type="checkbox" name="confirmed_delete" value="1" required> I want to delete this ${p.status === "rejected" ? "rejected post" : "draft"}.</label>
-      <div class="row"><button class="danger">Delete ${p.status === "rejected" ? "rejected post" : "draft"}</button></div></form>`;
+      <label><input type="checkbox" name="confirmed_delete" value="1"> I want to delete this ${p.status === "rejected" ? "rejected post" : "draft"}.</label>
+      <div class="row"><button type="submit" class="danger">Delete ${p.status === "rejected" ? "rejected post" : "draft"}</button></div></form>`;
     }
   }
 
@@ -843,6 +859,7 @@ async function postPage(env: Env, session: Session, id: string, state: PageState
   const body = `
     <p><a href="/">← All posts and calendar</a></p>
     ${state.error ? `<div class="notice err">${esc(state.error)}</div>` : ""}
+    ${state.deleteError ? `<div class="notice err" role="alert">${esc(state.deleteError)}</div>` : ""}
     ${state.notice ? `<div class="notice">${esc(state.notice)}</div>` : ""}
     ${p.error ? `<div class="notice err">Publishing error: ${esc(p.error)}</div>` : ""}
     ${p.bluesky?.error ? `<div class="notice err">Bluesky error: ${esc(p.bluesky.error)}</div>` : ""}
@@ -1013,7 +1030,9 @@ async function postAction(req: Request, env: Env, session: Session, id: string, 
   if (!sameOrigin(req)) return new Response("Cross-site request refused", { status: 403 });
   const form = await req.formData();
   if (!(await checkCsrf(env, session, String(form.get("csrf") || "")))) {
-    return postPage(env, session, id, { error: "The form expired. Reload the page and try again." }, 403);
+    return postPage(env, session, id, action === "delete-draft"
+      ? { deleteError: "Not deleted: the form expired. Reload the page and try again." }
+      : { error: "The form expired. Reload the page and try again." }, 403);
   }
 
   // Logging an Open or Reopen in X press sends nothing and changes no content, so it
@@ -1091,17 +1110,21 @@ async function postAction(req: Request, env: Env, session: Session, id: string, 
   // the only way to release those. Session, same-origin and CSRF above still
   // apply, and the explicit confirmation guards against deleting the wrong copy.
   if (action === "delete-draft") {
+    // Every refusal renders inside the delete card (deleteError), never
+    // only in the banner at the top of the long editor page: from the
+    // button, a top-only banner reads as "nothing happened" (Gustav's
+    // genuine test, 20 Dec 2026).
     if (form.get("confirmed_delete") !== "1") {
-      return postPage(env, session, id, { error: "Tick the box to confirm you want to delete this draft. It cannot be undone." }, 400);
+      return postPage(env, session, id, { deleteError: "Not deleted: tick the box below to confirm you want to delete this draft, then press Delete again. It cannot be undone." }, 400);
     }
     const current = await getPost(env.DB, id);
     if (!current) return postPage(env, session, id, { error: "This post no longer exists." }, 404);
     if (current.updated_at !== String(form.get("expected_updated_at") || "")) {
-      return postPage(env, session, id, { error: "This post changed since you opened it. Reload and check before deleting." }, 409);
+      return postPage(env, session, id, { deleteError: "Not deleted: this post changed since you opened it, so the copy you are looking at may be out of date. Reload the page, check it is still the draft you mean, then delete." }, 409);
     }
     const deleted = await deletePost(env.DB, id, ["draft", "rejected"], current.updated_at);
     if (!deleted) {
-      return postPage(env, session, id, { error: "Not deleted: the post is no longer an unapproved draft or rejected post, an Instagram or Threads job is still active, or a TikTok transfer for it may already have reached TikTok. Reload and check the TikTok, Instagram and Threads cards." }, 409);
+      return postPage(env, session, id, { deleteError: "Not deleted: this post is no longer an unapproved draft or rejected post, or it has an Instagram, Threads or TikTok send recorded that must be resolved first. Check the cards above, then try again." }, 409);
     }
     await audit(env.DB, session.login, "deleted", id, "web").catch(() => undefined);
     return redirect("/");
