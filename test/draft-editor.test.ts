@@ -538,20 +538,34 @@ test("Month GET does not reconcile a legacy TikTok inbox transfer or approve its
   assert.equal((await getPost(db,p.id))!.status,"scheduled");
 });
 
+function deleteCard(html:string):string {
+  const match=html.match(/<(form|div)\b[^>]*id="delete-draft"[^>]*>[\s\S]*?<\/\1>/);
+  assert.ok(match,"delete card must exist");
+  return match[0];
+}
+
 test("delete draft button removes an unapproved draft or rejected post, with no PIN, and nothing else",async()=>{
   const p=await draft();
   const editor=await (await get("/post/"+p.id)).text();
-  assert.match(editor,new RegExp('action="/post/'+p.id+'/delete-draft"'));
+  const card=deleteCard(editor);
+  assert.match(card,new RegExp('action="/post/'+p.id+'/delete-draft#delete-draft"'));
+  const tick=card.match(/<input\b[^>]*name="confirmed_delete"[^>]*>/);
+  assert.ok(tick,"confirmation checkbox must exist");
+  assert.doesNotMatch(tick[0],/\brequired\b/);
   assert.match(editor,/Delete draft/);
   // Without the confirmation tick, nothing is deleted.
   const unticked=await call("/post/"+p.id+"/delete-draft",{expected_updated_at:p.updated_at});
   assert.equal(unticked.status,400);
-  assert.match(await unticked.text(),/Not deleted: tick the box below to confirm/);
+  assert.match(deleteCard(await unticked.text()),/<p class="notice err" role="alert">Not deleted: tick the box below to confirm/);
   assert.ok(await getPost(db,p.id));
   // A stale version is refused.
   const stale=await call("/post/"+p.id+"/delete-draft",{expected_updated_at:"2020-01-01T00:00:00.000Z",confirmed_delete:"1"});
   assert.equal(stale.status,409);
-  assert.match(await stale.text(),/Not deleted: this post changed since you opened it/);
+  assert.match(deleteCard(await stale.text()),/<p class="notice err" role="alert">Not deleted: this post changed since you opened it/);
+  assert.ok(await getPost(db,p.id));
+  const expired=await call("/post/"+p.id+"/delete-draft",{expected_updated_at:p.updated_at,confirmed_delete:"1"},{csrf:"expired"});
+  assert.equal(expired.status,403);
+  assert.match(deleteCard(await expired.text()),/<p class="notice err" role="alert">Not deleted: the form expired/);
   assert.ok(await getPost(db,p.id));
   // Cross-origin and signed-out requests are refused.
   assert.equal((await call("/post/"+p.id+"/delete-draft",{expected_updated_at:p.updated_at,confirmed_delete:"1"},{origin:"https://evil.example"})).status,403);
@@ -561,6 +575,22 @@ test("delete draft button removes an unapproved draft or rejected post, with no 
   const res=await call("/post/"+p.id+"/delete-draft",{expected_updated_at:p.updated_at,confirmed_delete:"1"});
   assert.equal(res.status,302,await res.clone().text());
   assert.equal(await getPost(db,p.id),null);
+});
+
+test("delete refusal remains at the card when a draft was approved after opening",async()=>{
+  for (const changeVersion of [false,true]) {
+    const p=await draft();
+    assert.match(deleteCard(await (await get("/post/"+p.id)).text()),/delete-draft#delete-draft/);
+    const approvedAt=new Date().toISOString();
+    await db.prepare("UPDATE posts SET status='scheduled', approved_at=?, updated_at=? WHERE id=?")
+      .bind(approvedAt,changeVersion?"2026-01-01T00:00:00.000Z":p.updated_at,p.id).run();
+    const response=await call("/post/"+p.id+"/delete-draft",{expected_updated_at:p.updated_at,confirmed_delete:"1"});
+    assert.equal(response.status,409);
+    const card=deleteCard(await response.text());
+    assert.match(card,changeVersion?/Not deleted: this post changed since you opened it/:/Not deleted: this post is no longer an unapproved draft/);
+    assert.doesNotMatch(card,/<form\b|<button\b/);
+    assert.equal((await getPost(db,p.id))?.status,"scheduled");
+  }
 });
 
 test("delete draft never removes an approved post or a post with an active Instagram job",async()=>{

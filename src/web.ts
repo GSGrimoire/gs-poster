@@ -648,6 +648,12 @@ async function postPage(env: Env, session: Session, id: string, state: PageState
       <input id="tiktok-redraft-pin" name="pin" type="password" required>
       <button type="submit">Move TikTok post back to drafts</button></form>`;
   }
+  // A stale form can arrive after approval. Keep the fragment target visible
+  // even when the post no longer qualifies for the delete form.
+  if (state.deleteError && !(["draft", "rejected"].includes(p.status) && !p.approved_at)) {
+    actions += `<div class="card" id="delete-draft"><p class="notice err" role="alert">${esc(state.deleteError)}</p>
+      <p>This post is no longer an unapproved draft or rejected post. Check its current status before taking further action.</p></div>`;
+  }
   if ((p.status === "draft" || p.status === "rejected") && !p.approved_at) {
     // A TikTok transfer that may have reached TikTok keeps its post: the
     // transfer record is the only local evidence. Only a definitively
