@@ -6,8 +6,12 @@
  *
  * Nothing here adds a new way to reach TikTok. The send reuses the existing
  * claimed, exactly-once transfer functions (claim row first, no automatic
- * retry, uncertain outcomes kept for human reconciliation). Direct Post stays
- * hidden and is never chosen here.
+ * retry, uncertain outcomes kept for human reconciliation).
+ *
+ * Issue #149 adds the per-draft mode: inbox (default, above) or Direct Post.
+ * Direct approval only queues a frozen job in tiktok-direct.ts; cron fires
+ * it at the approved time. Unaudited Direct Post lands private (SELF_ONLY)
+ * and the account must be private at posting time.
  */
 import type { Env } from "./env.ts";
 import { tiktokMedia, type Post } from "./db.ts";
@@ -15,9 +19,10 @@ import { parseUploadRef } from "./upload.ts";
 import { canRetryTikTokTransfer, startTikTokInboxTransfer, type TikTokInboxTransfer } from "./tiktok-inbox.ts";
 import { startTikTokContentTransfer } from "./tiktok-posting.ts";
 import { TIKTOK_CAPTION_PHOTO, TIKTOK_CAPTION_VIDEO, TIKTOK_PHOTO_MAX } from "./platforms.ts";
+import type { TikTokJob } from "./tiktok-direct.ts";
 
 export type TikTokReleasePlan =
-  | { ok: true; type: "PHOTO" | "VIDEO"; count: number; title: string; caption: string; retry: boolean }
+  | { ok: true; mode: "inbox" | "direct"; type: "PHOTO" | "VIDEO"; count: number; title: string; caption: string; retry: boolean }
   | { ok: false; reason: string; offered: boolean };
 
 /**
@@ -27,13 +32,21 @@ export type TikTokReleasePlan =
  */
 export function tiktokReleasePlan(
   p: Post, conn: { scopes: string } | null, transfer: TikTokInboxTransfer | null,
+  job: TikTokJob | null = null,
 ): TikTokReleasePlan {
   if (!p.tiktok_enabled) return { ok: false, offered: false, reason: "TikTok is not selected for this draft." };
+  const mode = p.tiktok_mode === "direct" ? "direct" : "inbox";
+  if (job && job.status !== "cancelled")
+    return { ok: false, offered: false, reason: job.status === "done"
+      ? "This post already went to TikTok by Direct Post. Make a new draft to post it again."
+      : "TikTok Direct Post already has an approved job for this post. Cancel it in the TikTok card first." };
   const retry = !!transfer && canRetryTikTokTransfer(transfer);
   if (transfer && !retry)
     return { ok: false, offered: false, reason: `Already sent to TikTok (${transfer.status.replaceAll("_", " ")}). See the TikTok card.` };
   if (!conn) return { ok: false, offered: true, reason: "Connect TikTok first (TikTok settings)." };
-  if (!conn.scopes.split(",").includes("video.upload"))
+  if (mode === "direct" && !conn.scopes.split(",").includes("video.publish"))
+    return { ok: false, offered: true, reason: "The TikTok connection lacks Direct Post permission (video.publish). Reconnect in TikTok settings and consent to it, or switch this draft to Send to TikTok inbox." };
+  if (mode === "inbox" && !conn.scopes.split(",").includes("video.upload"))
     return { ok: false, offered: true, reason: "The TikTok connection lacks inbox upload permission. Reconnect in TikTok settings." };
   const media = tiktokMedia(p);
   // Never leak an internal GS Poster draft name into a public TikTok title.
@@ -43,7 +56,7 @@ export function tiktokReleasePlan(
     if (!/^upload:\/\/[a-f0-9]{32}\.mp4$/.test(media.video))
       return { ok: false, offered: true, reason: "TikTok needs a privately uploaded MP4. Reattach the video." };
     if (text.length > TIKTOK_CAPTION_VIDEO) return { ok: false, offered: true, reason: `The TikTok caption is over ${TIKTOK_CAPTION_VIDEO} characters.` };
-    return { ok: true, type: "VIDEO", count: 1, title, caption: text, retry };
+    return { ok: true, mode, type: "VIDEO", count: 1, title, caption: text, retry };
   }
   if (!media.images.length) return { ok: false, offered: true, reason: "Add photos or a video for TikTok first." };
   if (!title) return { ok: false, offered: true, reason: "Enter a public TikTok carousel title in the TikTok editor." };
@@ -52,7 +65,7 @@ export function tiktokReleasePlan(
   if (media.images.some((u) => { const r = parseUploadRef(u); return !r || r.ext === "mp4"; }))
     return { ok: false, offered: true, reason: "TikTok needs privately uploaded photos. Reattach them through Add photos." };
   if (text.length > TIKTOK_CAPTION_PHOTO) return { ok: false, offered: true, reason: `The TikTok caption is over ${TIKTOK_CAPTION_PHOTO} characters.` };
-  return { ok: true, type: "PHOTO", count: media.images.length, title, caption: text, retry };
+  return { ok: true, mode, type: "PHOTO", count: media.images.length, title, caption: text, retry };
 }
 
 /**

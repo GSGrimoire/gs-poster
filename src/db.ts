@@ -47,6 +47,8 @@ export interface Post {
   tiktok_title: string | null;
   /** Draft preference: ask TikTok to add recommended music to a photo carousel on Direct Post. */
   tiktok_auto_music?: boolean;
+  /** How TikTok gets this draft: inbox (default) or scheduled Direct Post. */
+  tiktok_mode?: TikTokMode;
   link: string | null;
   images: string[];
   /** Null means a legacy shared gallery; [] means explicitly independent TikTok media. */
@@ -62,7 +64,7 @@ export interface Post {
   created_by: string | null;
   approved_at: string | null;
   facebook_enabled: boolean;
-  /** TikTok inbox-only workflow; no automatic publication. */
+  /** TikTok target selected; mode decides inbox transfer or scheduled Direct Post. */
   tiktok_enabled?: boolean;
   bluesky: BlueskyTarget | null;
   /** Retained editing data for a disabled target. Never published. */
@@ -88,8 +90,12 @@ export interface ThreadsDraft {
   media: ThreadsMedia;
 }
 
-export interface Row extends Omit<Post, "images" | "tiktok_images" | "facebook_enabled" | "tiktok_enabled" | "tiktok_auto_music" | "bluesky" | "instagram" | "threads" | "group_suggestions"> {
+export const TIKTOK_MODES = ["inbox", "direct"] as const;
+export type TikTokMode = typeof TIKTOK_MODES[number];
+
+export interface Row extends Omit<Post, "images" | "tiktok_images" | "facebook_enabled" | "tiktok_enabled" | "tiktok_auto_music" | "tiktok_mode" | "bluesky" | "instagram" | "threads" | "group_suggestions"> {
   tiktok_auto_music?: number | null;
+  tiktok_mode?: string | null;
   th_caption?: string | null;
   th_media?: string | null;
   th_status?: string | null;
@@ -150,6 +156,16 @@ export const TIKTOK_INBOX_TRANSFERS_DDL = `CREATE TABLE IF NOT EXISTS tiktok_inb
   post_id TEXT PRIMARY KEY, status TEXT NOT NULL, publish_id TEXT, media_ref TEXT NOT NULL,
   created_at TEXT NOT NULL, updated_at TEXT NOT NULL, sent_by TEXT NOT NULL, error TEXT,
   remote_status TEXT)`;
+/** Approved TikTok Direct Post jobs (tiktok-direct.ts), defined here for the same guards.
+ * Frozen at PIN approval; cron fires at due_at because TikTok has no native scheduling. */
+export const TIKTOK_JOBS_DDL = `CREATE TABLE IF NOT EXISTS tiktok_jobs (
+  post_id TEXT PRIMARY KEY, status TEXT NOT NULL, media_type TEXT NOT NULL, due_at TEXT NOT NULL,
+  caption TEXT NOT NULL, title TEXT NOT NULL, media TEXT NOT NULL, privacy TEXT NOT NULL,
+  disable_comment INTEGER NOT NULL DEFAULT 1, disable_duet INTEGER NOT NULL DEFAULT 1,
+  disable_stitch INTEGER NOT NULL DEFAULT 1, auto_music INTEGER NOT NULL DEFAULT 0,
+  brand_organic INTEGER NOT NULL DEFAULT 0, brand_content INTEGER NOT NULL DEFAULT 0,
+  ai_generated INTEGER NOT NULL DEFAULT 0, error TEXT, ambiguous INTEGER NOT NULL DEFAULT 0,
+  lease_until TEXT, created_by TEXT NOT NULL, updated_at TEXT NOT NULL, open_id TEXT NOT NULL)`;
 /** Job states that are under way: their time and their post are fixed. */
 const IG_STARTED = "('preparing','processing','sending')";
 /** An approved Instagram job that may still publish (or whose result is unclear):
@@ -159,6 +175,9 @@ const igPending = (alias: string) =>
   `EXISTS (SELECT 1 FROM instagram_jobs j WHERE j.post_id = ${alias}.id AND j.status IN ${IG_PENDING})`;
 const thPending = (alias: string) =>
   `EXISTS (SELECT 1 FROM threads_jobs t WHERE t.post_id = ${alias}.id AND t.status IN ${IG_PENDING})`;
+const TT_PENDING = "('scheduled','preparing','sending','failed')";
+const ttPending = (alias: string) =>
+  `EXISTS (SELECT 1 FROM tiktok_jobs k WHERE k.post_id = ${alias}.id AND k.status IN ${TT_PENDING})`;
 
 let schemaReady = false;
 
@@ -176,6 +195,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
       tiktok_caption TEXT,
       tiktok_title TEXT,
       tiktok_auto_music INTEGER NOT NULL DEFAULT 0,
+      tiktok_mode TEXT NOT NULL DEFAULT 'inbox',
       link TEXT,
       images TEXT NOT NULL DEFAULT '[]',
       tiktok_images TEXT,
@@ -231,6 +251,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     db.prepare(INSTAGRAM_JOBS_DDL),
     db.prepare(THREADS_JOBS_DDL),
     db.prepare(TIKTOK_INBOX_TRANSFERS_DDL),
+    db.prepare(TIKTOK_JOBS_DDL),
     // Threads editing data; 'draft' means selected, 'disabled' keeps it paused.
     db.prepare(`CREATE TABLE IF NOT EXISTS threads_targets (
       post_id TEXT PRIMARY KEY,
@@ -255,7 +276,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     catch(error) { if (!/duplicate column name/i.test(String(error))) throw error; }
   }
   const platformColumns=await db.prepare("PRAGMA table_info(posts)").all<{name:string}>();
-  for(const [name,definition] of [["facebook_enabled","INTEGER NOT NULL DEFAULT 1"],["tiktok_enabled","INTEGER NOT NULL DEFAULT 0"],["tiktok_caption","TEXT"],["tiktok_title","TEXT"],["tiktok_auto_music","INTEGER NOT NULL DEFAULT 0"],["tiktok_images","TEXT"],["tiktok_video","TEXT"],["x_opened_at","TEXT"],["group_suggestions","TEXT"]]) {
+  for(const [name,definition] of [["facebook_enabled","INTEGER NOT NULL DEFAULT 1"],["tiktok_enabled","INTEGER NOT NULL DEFAULT 0"],["tiktok_caption","TEXT"],["tiktok_title","TEXT"],["tiktok_auto_music","INTEGER NOT NULL DEFAULT 0"],["tiktok_mode","TEXT NOT NULL DEFAULT 'inbox'"],["tiktok_images","TEXT"],["tiktok_video","TEXT"],["x_opened_at","TEXT"],["group_suggestions","TEXT"]]) {
     if(!platformColumns.results.some(column=>column.name===name)) {
       try {await db.prepare("ALTER TABLE posts ADD COLUMN "+name+" "+definition).run();}
       catch(error){if(!/duplicate column name/i.test(String(error)))throw error;}
@@ -302,6 +323,7 @@ export function fromRow(r: Row): Post {
     facebook_enabled: r.bs_caption === null || r.bs_status === "disabled" ? r.facebook_enabled !== 0 : r.bs_facebook_enabled !== 0,
     tiktok_enabled: r.tiktok_enabled !== 0,
     tiktok_auto_music: r.tiktok_auto_music === 1,
+    tiktok_mode: r.tiktok_mode === "direct" ? "direct" : "inbox",
     bluesky: r.bs_status === "disabled" ? null : bluesky,
     bluesky_paused: r.bs_status === "disabled" ? bluesky : null,
     instagram: r.ig_status === "disabled" ? null : instagram,
@@ -323,6 +345,7 @@ export interface NewPost {
   tiktok_caption?: string | null;
   tiktok_title?: string | null;
   tiktok_auto_music?: boolean;
+  tiktok_mode?: TikTokMode;
   link?: string | null;
   images: string[];
   tiktok_images?: string[] | null;
@@ -344,9 +367,9 @@ export async function createPost(db: D1Database, p: NewPost): Promise<Post> {
   const now = new Date().toISOString();
   const id = newId();
   const inserts = [
-    db.prepare(`INSERT INTO posts (id, created_at, updated_at, status, label, release, message, tiktok_caption, tiktok_title, tiktok_auto_music, link, images, tiktok_images, tiktok_video, video, facebook_enabled, tiktok_enabled, scheduled_at, created_by, group_suggestions)
-       VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(id, now, now, p.label ?? null, p.release ?? null, p.message, p.tiktok_caption ?? null, p.tiktok_title ?? null, p.tiktok_auto_music ? 1 : 0, p.link ?? null, JSON.stringify(p.images),p.tiktok_images===undefined || p.tiktok_images===null ? null : JSON.stringify(p.tiktok_images),p.tiktok_video??null, p.video ?? null, p.facebook_enabled===false?0:1, p.tiktok_enabled?1:0, p.scheduled_at, p.created_by, writeGroupSuggestions(p.group_suggestions ?? null)),
+    db.prepare(`INSERT INTO posts (id, created_at, updated_at, status, label, release, message, tiktok_caption, tiktok_title, tiktok_auto_music, tiktok_mode, link, images, tiktok_images, tiktok_video, video, facebook_enabled, tiktok_enabled, scheduled_at, created_by, group_suggestions)
+       VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(id, now, now, p.label ?? null, p.release ?? null, p.message, p.tiktok_caption ?? null, p.tiktok_title ?? null, p.tiktok_auto_music ? 1 : 0, p.tiktok_mode === "direct" ? "direct" : "inbox", p.link ?? null, JSON.stringify(p.images),p.tiktok_images===undefined || p.tiktok_images===null ? null : JSON.stringify(p.tiktok_images),p.tiktok_video??null, p.video ?? null, p.facebook_enabled===false?0:1, p.tiktok_enabled?1:0, p.scheduled_at, p.created_by, writeGroupSuggestions(p.group_suggestions ?? null)),
   ];
   if (p.bluesky) inserts.push(db.prepare(`INSERT INTO bluesky_targets
       (post_id, caption, images, video, patreon, facebook_enabled) VALUES (?, ?, ?, ?, ?, ?)`)
@@ -408,7 +431,8 @@ export async function updateCalendarTime(
     ? "id = ? AND updated_at = ? AND status = 'scheduled' AND approved_at IS NOT NULL" + guard
     : "id = ? AND updated_at = ? AND status IN ('draft','rejected') AND approved_at IS NULL")
     + ` AND NOT EXISTS (SELECT 1 FROM instagram_jobs j WHERE j.post_id = posts.id AND j.status IN ${IG_STARTED})`
-    + ` AND NOT EXISTS (SELECT 1 FROM threads_jobs t WHERE t.post_id = posts.id AND t.status IN ${IG_STARTED})`;
+    + ` AND NOT EXISTS (SELECT 1 FROM threads_jobs t WHERE t.post_id = posts.id AND t.status IN ${IG_STARTED})`
+    + ` AND NOT EXISTS (SELECT 1 FROM tiktok_jobs k WHERE k.post_id = posts.id AND k.status IN ('preparing','sending'))`;
   const whereArgs = approved && hasBluesky ? [id, version, id] : [id, version];
   const fenced = `EXISTS (SELECT 1 FROM posts WHERE ${where})`;
   // One transaction: the post's time and its waiting Instagram and Threads jobs
@@ -423,6 +447,8 @@ export async function updateCalendarTime(
     db.prepare(`UPDATE instagram_jobs SET due_at = ?, updated_at = ? WHERE post_id = ? AND status = 'scheduled' AND ${fenced}`)
       .bind(when, now, id, ...whereArgs),
     db.prepare(`UPDATE threads_jobs SET due_at = ?, updated_at = ? WHERE post_id = ? AND status = 'scheduled' AND ${fenced}`)
+      .bind(when, now, id, ...whereArgs),
+    db.prepare(`UPDATE tiktok_jobs SET due_at = ?, updated_at = ? WHERE post_id = ? AND status = 'scheduled' AND ${fenced}`)
       .bind(when, now, id, ...whereArgs),
     db.prepare(`UPDATE posts SET scheduled_at = ?, updated_at = ? WHERE ${where}`).bind(when, now, ...whereArgs),
   ]);
@@ -480,7 +506,7 @@ export async function reopenCancelledDraft(
   const results = await db.batch([
     db.prepare("UPDATE posts SET status='draft', approved_at=NULL, scheduled_at=NULL, " +
       "fb_post_id=NULL, permalink=NULL, error=NULL, note=NULL, updated_at=? " +
-      "WHERE id=? AND status='cancelled' AND updated_at=? AND " + safeBluesky + " AND NOT " + igPending("posts") + " AND NOT " + thPending("posts"))
+      "WHERE id=? AND status='cancelled' AND updated_at=? AND " + safeBluesky + " AND NOT " + igPending("posts") + " AND NOT " + thPending("posts") + " AND NOT " + ttPending("posts"))
       .bind(now,id,expectedVersion),
     db.prepare("UPDATE bluesky_targets SET status='draft', error=NULL, uri=NULL, cid=NULL, " +
       "card_uri=NULL, permalink=NULL, started_at=NULL WHERE changes()=1 AND post_id=? " +
@@ -661,7 +687,7 @@ export async function reopenFailedDraft(
         scheduled_at = CASE WHEN scheduled_at > ? THEN scheduled_at ELSE NULL END, updated_at = ?
       WHERE id = ? AND updated_at = ? AND status IN ('failed','rejected') AND fb_post_id IS NULL
         AND (approved_at IS NULL OR ? = 1)
-        AND NOT ${igPending("posts")} AND NOT ${thPending("posts")}
+        AND NOT ${igPending("posts")} AND NOT ${thPending("posts")} AND NOT ${ttPending("posts")}
         AND NOT EXISTS (SELECT 1 FROM bluesky_targets b WHERE b.post_id = posts.id AND
           (b.status IN ('scheduled','publishing','published') OR b.uri IS NOT NULL OR b.cid IS NOT NULL
            OR b.card_uri IS NOT NULL OR b.permalink IS NOT NULL))`)
@@ -683,6 +709,8 @@ export interface EditorDraft {
   tiktok_title: string | null;
   /** Undefined keeps the stored preference (older editor callers). */
   tiktok_auto_music?: boolean;
+  /** Undefined keeps the stored mode (older editor callers). */
+  tiktok_mode?: TikTokMode;
   bluesky_enabled: boolean;
   instagram_enabled: boolean;
   /** Undefined leaves Threads alone (older callers). */
@@ -724,19 +752,22 @@ export async function saveEditorDraft(
   // millisecond version can no longer let a losing save change a sibling.
   const editable = `id = ? AND updated_at = ? AND status IN ('draft','rejected') AND approved_at IS NULL
         AND ((scheduled_at IS ? AND ? = 1) OR NOT ${igPending("posts")})
-        AND ((scheduled_at IS ? AND ? = 1) OR NOT ${thPending("posts")})`;
+        AND ((scheduled_at IS ? AND ? = 1) OR NOT ${thPending("posts")})
+        AND ((scheduled_at IS ? AND tiktok_enabled = 1 AND ? = 1 AND (? = 1 OR tiktok_mode = ?)) OR NOT ${ttPending("posts")})`;
   // With an approved Instagram or Threads job pending, the time and that
   // platform's switch are frozen here; only the PIN-gated cancel or move
   // changes them. Undefined threads_enabled (older callers) leaves Threads on.
   const fenceArgs = [id, expectedVersion, next.scheduled_at, next.instagram_enabled ? 1 : 0,
-    next.scheduled_at, next.threads_enabled === false ? 0 : 1];
+    next.scheduled_at, next.threads_enabled === false ? 0 : 1,
+    next.scheduled_at, next.tiktok_enabled ? 1 : 0,
+    next.tiktok_mode === undefined ? 1 : 0, next.tiktok_mode ?? "inbox"];
   const fenced = `EXISTS (SELECT 1 FROM posts WHERE ${editable})`;
-  const parent = db.prepare(`UPDATE posts SET status = 'draft', message = ?, tiktok_caption = ?, tiktok_title = ?, tiktok_auto_music = CASE WHEN ? = 1 THEN ? ELSE tiktok_auto_music END, images = ?, tiktok_images = ?,
+  const parent = db.prepare(`UPDATE posts SET status = 'draft', message = ?, tiktok_caption = ?, tiktok_title = ?, tiktok_auto_music = CASE WHEN ? = 1 THEN ? ELSE tiktok_auto_music END, tiktok_mode = CASE WHEN ? = 1 THEN ? ELSE tiktok_mode END, images = ?, tiktok_images = ?,
         video = ?, tiktok_video = ?, facebook_enabled = ?, tiktok_enabled = ?, scheduled_at = ?, label = ?, release = ?,
         link = CASE WHEN ? = 1 THEN ? ELSE link END,
         group_suggestions = CASE WHEN ? = 1 THEN ? ELSE group_suggestions END, updated_at = ?
       WHERE ${editable}`)
-      .bind(next.message, next.tiktok_caption, next.tiktok_title ?? null, next.tiktok_auto_music === undefined ? 0 : 1, next.tiktok_auto_music ? 1 : 0, JSON.stringify(next.images),
+      .bind(next.message, next.tiktok_caption, next.tiktok_title ?? null, next.tiktok_auto_music === undefined ? 0 : 1, next.tiktok_auto_music ? 1 : 0, next.tiktok_mode === undefined ? 0 : 1, next.tiktok_mode ?? "inbox", JSON.stringify(next.images),
         next.tiktok_images === null ? null : JSON.stringify(next.tiktok_images),
         next.video, next.tiktok_video, next.facebook_enabled ? 1 : 0, next.tiktok_enabled ? 1 : 0,
         next.scheduled_at, next.label, next.release,
@@ -945,6 +976,7 @@ export async function deletePost(
       ${expectedUpdatedAt !== undefined ? "AND updated_at = ?" : ""}
       AND NOT EXISTS (SELECT 1 FROM instagram_jobs j WHERE j.post_id = posts.id AND j.status <> 'cancelled')
       AND NOT EXISTS (SELECT 1 FROM threads_jobs t WHERE t.post_id = posts.id AND t.status <> 'cancelled')
+      AND NOT EXISTS (SELECT 1 FROM tiktok_jobs k WHERE k.post_id = posts.id AND k.status <> 'cancelled')
       AND NOT EXISTS (SELECT 1 FROM tiktok_inbox_transfers tt WHERE tt.post_id = posts.id
         AND NOT (tt.status IN ('rejected', 'cleared') AND tt.publish_id IS NULL))`)
     .bind(id, ...onlyIfStatus, ...(expectedUpdatedAt !== undefined ? [expectedUpdatedAt] : []))
@@ -953,6 +985,7 @@ export async function deletePost(
     await db.prepare("DELETE FROM bluesky_targets WHERE post_id = ?").bind(id).run();
     await db.prepare("DELETE FROM instagram_targets WHERE post_id = ?").bind(id).run();
     await db.prepare("DELETE FROM threads_targets WHERE post_id = ?").bind(id).run();
+    await db.prepare("DELETE FROM tiktok_jobs WHERE post_id = ?").bind(id).run();
     // Only a definitively nothing-sent transfer row can remain at this point.
     await db.prepare("DELETE FROM tiktok_inbox_transfers WHERE post_id = ?").bind(id).run();
     return true;
@@ -972,7 +1005,7 @@ export async function audit(db: D1Database, actor: string, action: string, postI
 export async function rejectDraft(db: D1Database, id: string, note: string | null): Promise<boolean> {
   await ensureSchema(db);
   const res = await db.prepare(`UPDATE posts SET status = 'rejected', note = ?, updated_at = ?
-    WHERE id = ? AND status = 'draft' AND NOT ${igPending("posts")} AND NOT ${thPending("posts")}`).bind(note, new Date().toISOString(), id).run();
+    WHERE id = ? AND status = 'draft' AND NOT ${igPending("posts")} AND NOT ${thPending("posts")} AND NOT ${ttPending("posts")}`).bind(note, new Date().toISOString(), id).run();
   return (res.meta.changes ?? 0) === 1;
 }
 

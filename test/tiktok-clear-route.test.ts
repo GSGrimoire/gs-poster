@@ -106,7 +106,7 @@ test("signed-in editor with PIN and confirmation clears it once, revoking grants
   assert.equal((await send(id)).status,409);
 });
 
-test("a hand-made Direct Post form is refused while Direct Post is hidden",async()=>{
+test("a hand-made Direct Post form without valid media is refused, nothing sent",async()=>{
   const p=await createPost(db,{message:"Carousel",images:[],video:null,created_by:"test",
     scheduled_at:null,facebook_enabled:false,tiktok_enabled:true,bluesky:null});
   await db.prepare("DELETE FROM pin_failures").run();
@@ -117,7 +117,7 @@ test("a hand-made Direct Post form is refused while Direct Post is hidden",async
   const res=await mf.dispatchFetch(ORIGIN+"/post/"+p.id+"/tiktok-send",{method:"POST",redirect:"manual",
     headers:{Origin:ORIGIN,"Sec-Fetch-Site":"same-origin",Cookie:SESSION_COOKIE+"="+raw,
       "Content-Type":"application/x-www-form-urlencoded"},body:form.toString()});
-  assert.equal(res.status,400);
-  assert.match(await res.text(),/Direct Post is switched off/);
+  assert.equal(res.status,409);
+  assert.match(await res.text(),/TikTok/);
   assert.equal(await getTikTokInboxTransfer(db,p.id),null);
 });

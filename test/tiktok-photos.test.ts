@@ -110,10 +110,12 @@ test("Direct PHOTO requires fresh TikTok creator options and SELF_ONLY",async()=
   return Response.json({data:{publish_id:"p_pub_url~test"},error:{code:"ok"}});
  };
  try{
-  // Direct Post is hidden for now; the backend path stays tested for later.
+  // Issue #149: both paths are shown, Direct Post labelled private.
   const text=await (await tiktokOptionsPage(env,session,p.id)).text();
-  assert.doesNotMatch(text,/Publish privately now/);
+  assert.match(text,/Publish privately now/);
   assert.match(text,/Send to TikTok inbox/);
+  assert.match(text,/not audited/);
+  assert.match(text,/<option value="" selected>Choose privacy<\/option>/);
   const result=await startTikTokContentTransfer(env,p.id,p.updated_at,session.login,options("DIRECT_POST"));
   assert.equal(result.status,"processing");
   assert.equal(result.post_mode,"DIRECT_POST");

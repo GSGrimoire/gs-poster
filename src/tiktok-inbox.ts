@@ -100,6 +100,35 @@ export async function claimTikTokTransfer(
 }
 
 /**
+ * Claim a transfer for an approved Direct Post job that has crossed its
+ * one-way sending barrier. Fenced on the job, not the post version, because
+ * sibling approvals may have moved the post version after PIN approval.
+ * Same duplicate barrier as claimTikTokTransfer.
+ */
+export async function claimTikTokTransferForJob(
+  db: D1Database, postId: string, media: string, actor: string, mediaType: "PHOTO" | "VIDEO",
+): Promise<string> {
+  const now = new Date().toISOString();
+  const claim = await db.prepare(`INSERT INTO tiktok_inbox_transfers
+    (post_id,status,publish_id,media_ref,created_at,updated_at,sent_by,error,remote_status,post_mode,media_type,post_version)
+    SELECT id,'transferring',NULL,?,?,?,?,NULL,NULL,'DIRECT_POST',?,updated_at FROM posts
+    WHERE id=? AND tiktok_enabled=1
+      AND EXISTS (SELECT 1 FROM tiktok_jobs k WHERE k.post_id=posts.id AND k.status='sending')
+    ON CONFLICT(post_id) DO UPDATE SET status='transferring',publish_id=NULL,media_ref=excluded.media_ref,
+      created_at=excluded.created_at,updated_at=excluded.updated_at,sent_by=excluded.sent_by,error=NULL,
+      remote_status=NULL,post_mode=excluded.post_mode,media_type=excluded.media_type,
+      post_version=excluded.post_version,failure_code=NULL
+    WHERE (tiktok_inbox_transfers.status IN ('rejected','cleared') AND tiktok_inbox_transfers.publish_id IS NULL)
+       OR (tiktok_inbox_transfers.status='failed' AND tiktok_inbox_transfers.remote_status='FAILED'
+         AND tiktok_inbox_transfers.publish_id IS NOT NULL
+         AND tiktok_inbox_transfers.failure_code IN (${retryableFailures.map(() => "?").join(",")}))`)
+    .bind(media,now,now,actor,mediaType,postId,...retryableFailures).run();
+  if (claim.meta.changes !== 1)
+    throw new Error("A TikTok transfer already exists for this post, so nothing was sent again. Check the TikTok card.");
+  return now;
+}
+
+/**
  * Record a definitive refusal for one attempt, fenced by its claim time.
  * Grants are deleted first in the same D1 transaction, while the row is still
  * `transferring`, so no new attempt can have claimed it or created grants yet.

@@ -101,7 +101,7 @@ When creating a GS Grimoire product, image carousel, or reel:
 - Decide the media order first, and use the uploaded reference for each individual image. A 4-image Bluesky post needs an alternative description for each image.
 - Create a descriptive draft caption consistent with GS Grimoire's house rules.
 - For Facebook/Bluesky, use their respective options in `draft_post`.
-- For TikTok-only drafts, set `tiktok_enabled: true` and `facebook_enabled: false`. TikTok's Web approval page separately offers inbox upload and restricted Direct Post testing.
+- For TikTok-only drafts, set `tiktok_enabled: true` and `facebook_enabled: false`. Set tiktok_mode inbox (default, sent on PIN approval, finished in the app) or direct (PIN approval queues a private Direct Post for publish_at, flipped to Everyone in TikTok afterwards because the app is unaudited).
 - The scheduled time entered in a draft is a planner time for TikTok, **not** a TikTok release instruction. TikTok still requires manual transfer approval with a PIN.
 - If the assistant lacks file byte access, report that limitation and provide the short-lived upload page instead of promising an automatic transfer.
 - Media URLs and references may contain sensitive, temporary credentials. Do not display, log or forward the one-time `upload_url` beyond the editor's private conversation.

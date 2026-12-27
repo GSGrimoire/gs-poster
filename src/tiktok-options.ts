@@ -10,11 +10,12 @@ import {imagePreviewUrl,linkedThumbnail} from "./image-preview.ts";
 import {TIKTOK_MEDIA_PREFIX} from "./tiktok-media.ts";
 
 /**
- * Direct Post is hidden while the TikTok app is unaudited: it only works on a
- * private account and has never succeeded for GS Grimoire. Inbox transfer is the
- * one path shown. Flip to true to bring the Direct Post form and route back.
+ * Both TikTok paths are shown (issue #149). The app is not audited and, for
+ * personal GS Poster, will not be: Direct Post lands private (SELF_ONLY),
+ * the account must be private at posting time, and the owner flips the post
+ * to Everyone in TikTok afterwards. Audit is a GrowFox requirement.
  */
-export const TIKTOK_DIRECT_POST_VISIBLE=false;
+export const TIKTOK_DIRECT_POST_VISIBLE=true;
 
 export async function tiktokOptionsPage(env:Env,session:Session,postId:string):Promise<Response> {
   const p=await getPost(env.DB,postId);
@@ -62,6 +63,7 @@ export async function tiktokOptionsPage(env:Env,session:Session,postId:string):P
       <textarea id="caption-${mode}" name="tiktok_caption" maxlength="${type==="PHOTO"?4000:2200}" style="min-height:120px">${esc(caption)}</textarea>
       <label><input type="checkbox" name="is_aigc" value="1"> AI-generated content (declare to TikTok)</label>
       <label><input type="checkbox" name="confirm_tiktok" value="1" required> I have rights to the media and explicitly authorize transferring it to TikTok now, not at the calendar time.</label>
+      ${mode==="DIRECT_POST"?'<p class="hint">By posting, you agree to TikTok\'s Music Usage Confirmation.</p>':""}
       <label>Approval PIN<input type="password" name="pin" required autocomplete="off"></label>`;
   }
   const inbox=scopes.includes("video.upload")?`<form method="post" action="/post/${esc(p.id)}/tiktok-send" class="step-card">
@@ -73,30 +75,31 @@ export async function tiktokOptionsPage(env:Env,session:Session,postId:string):P
       <button class="primary" type="submit">Send to TikTok inbox</button>
     </form>`:
     '<p class="notice err">video.upload not granted. Reconnect with this permission in TikTok settings.</p>';
-  const privacy=creator?.privacy_level_options.map(v=>
+  const privacy='<option value="" selected>Choose privacy</option>'+(creator?.privacy_level_options.map(v=>
     '<option value="'+esc(v)+'"'+(v!=="SELF_ONLY"?' disabled':'')+'>'+
-    esc(v==="SELF_ONLY"?"Only me (private test)":v+" (needs app audit)")+'</option>').join("")||"";
+    esc(v==="SELF_ONLY"?"Only me (private, flip to Everyone in TikTok later)":v+" (needs TikTok app audit)")+'</option>').join("")||"");
   const direct=!TIKTOK_DIRECT_POST_VISIBLE?"":creator&&creator.privacy_level_options.includes("SELF_ONLY")?
     `<form method="post" action="/post/${esc(p.id)}/tiktok-send" class="step-card">
       <div class="eyebrow">Option B | Immediate private publication</div>
-      <h3 style="margin:9px 0">Direct Post test</h3>
-      <p class="notice">This creates an actual TikTok post immediately. Unaudited testing is restricted to private, SELF_ONLY posts. It does not wait for a GS Poster calendar time.</p>
+      <h3 style="margin:9px 0">Direct Post now (private)</h3>
+      <p class="notice">This creates an actual TikTok post immediately, as a private Only me post. This app is not audited, so TikTok only allows private Direct Posts and your TikTok account must be set to private when it posts. After it lands, change the post to Everyone in TikTok. This form does not wait for a calendar time; scheduled Direct Post is approved from the draft editor.</p>
       <p>Creator: <strong>${esc(creator.creator_nickname)} (${esc(creator.creator_username)})</strong></p>
       ${fields("DIRECT_POST")}
       <label for="tt-privacy">Privacy choices reported by TikTok</label>
       <select name="privacy_level" id="tt-privacy" required>${privacy}</select>
       <p class="hint">Comments ${creator.comment_disabled?"disabled":"available"}, Duets ${creator.duet_disabled?"disabled":"available"}, Stitches ${creator.stitch_disabled?"disabled":"available"}.</p>
-      <label><input type="checkbox" name="disable_comment" value="1" ${creator.comment_disabled?"checked":""}> Disable comments</label>
+      <label><input type="checkbox" name="allow_comment" value="1" ${creator.comment_disabled?"disabled":""}> Allow comments${creator.comment_disabled?" (disabled in your TikTok settings)":""}</label>
       ${type==="VIDEO"?`
-        <label><input type="checkbox" name="disable_duet" value="1" ${creator.duet_disabled?"checked":""}> Disable Duets</label>
-        <label><input type="checkbox" name="disable_stitch" value="1" ${creator.stitch_disabled?"checked":""}> Disable Stitches</label>`:
+        <label><input type="checkbox" name="allow_duet" value="1" ${creator.duet_disabled?"disabled":""}> Allow Duets${creator.duet_disabled?" (disabled in your TikTok settings)":""}</label>
+        <label><input type="checkbox" name="allow_stitch" value="1" ${creator.stitch_disabled?"disabled":""}> Allow Stitches${creator.stitch_disabled?" (disabled in your TikTok settings)":""}</label>`:
         `<label><input type="checkbox" name="auto_music" value="1"${p.tiktok_auto_music?" checked":""}> Add TikTok recommended music</label><p class="hint">TikTok picks the track on Direct Post. You can change it later in TikTok.</p>`}
-      <label><input type="checkbox" name="brand_organic" value="1"> Promoting my own business</label>
-      <label><input type="checkbox" name="brand_content" value="1"> Paid third-party partnership</label>
+      <label><input type="checkbox" name="commercial_disclosure" value="1"> This content promotes a brand, product or service</label>
+      <label><input type="checkbox" name="brand_organic" value="1"> Your brand (labelled Promotional content)</label>
+      <label><input type="checkbox" name="brand_content" value="1"> Paid partnership (cannot be private, so unaudited Direct Post refuses it)</label>
       <label><input type="checkbox" name="confirm_direct" value="1" required> I consent to creating a private TikTok post immediately.</label>
       <button class="primary" type="submit">Publish privately now</button>
     </form>`:
-    '<p class="hint">'+esc(creatorError||"Direct Post requires video.publish consent and the SELF_ONLY option. Reconnect in TikTok settings if necessary.")+'</p>';
+    '<p class="hint">'+esc(creatorError||"Direct Post requires video.publish consent and the Only me option. Reconnect in TikTok settings and consent to Direct Post, or use Send to TikTok inbox.")+'</p>';
   const body=`<div class="hero">
     <div class="hero-kicker">GS Grimoire | Final review</div>
     <h2>${TIKTOK_DIRECT_POST_VISIBLE?"Choose how to share on TikTok.":"Send to your TikTok inbox."}</h2>

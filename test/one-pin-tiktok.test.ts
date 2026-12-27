@@ -116,7 +116,10 @@ test("the editor's release form carries TikTok inline, with the send-now warning
   assert.match(html,/name="confirm_tiktok" value="1" required/);
   assert.match(html,/Approve selected targets/);
   assert.doesNotMatch(html,/\/tiktok-options/,"no separate TikTok options step for drafts");
-  assert.doesNotMatch(html,/DIRECT_POST|Direct Post/);
+  // Issue #149: the mode choice is offered in the TikTok card, but an inbox
+  // draft's release form still sends to the inbox and queues no direct job.
+  assert.match(html,/name="tiktok_mode" value="inbox" checked/);
+  assert.doesNotMatch(html,/name="tiktok_privacy"/);
   assert.equal(outbound.length,0,"rendering sends nothing");
 });
 

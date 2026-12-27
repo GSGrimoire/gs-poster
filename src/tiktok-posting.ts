@@ -1,4 +1,4 @@
-/** Explicit, PIN-gated TikTok photo carousels and private Direct Post testing.
+/** Explicit, PIN-gated TikTok photo carousels and private Direct Post.
  * Uses TikTok PULL_FROM_URL from short-lived, unguessable public grants.
  * Does not schedule TikTok posts or bypass creator consent.
  */
@@ -26,12 +26,12 @@ export function validateTikTokPostOptions(options:TikTokPostOptions) {
     throw Error("Enter a public TikTok carousel title; the internal draft name is not a publishing title.");
   if(options.caption.length>(options.mediaType==="PHOTO"?4000:2200))
     throw Error("TikTok caption is too long.");
-  if(options.brandOrganic&&options.brandContent)
-    throw Error("Select either your own brand or paid partnership, not both.");
+  // Both commercial labels may be selected; TikTok then labels the post as a
+  // paid partnership. Branded content cannot be private, per TikTok guidelines.
   if(options.mode==="DIRECT_POST"&&options.privacy!=="SELF_ONLY")
-    throw Error("For this unaudited application, direct post tests must use SELF_ONLY privacy.");
+    throw Error("This TikTok app is not audited, so Direct Post can only create a private Only me (SELF_ONLY) post. Choose Only me, then change the post to Everyone in TikTok after it lands, or use Send to TikTok inbox.");
   if(options.mode==="DIRECT_POST"&&options.brandContent&&options.privacy==="SELF_ONLY")
-    throw Error("Private-only direct tests cannot include third-party branded content.");
+    throw Error("Branded content visibility cannot be private, and unaudited Direct Post is private only. Untick paid partnership, or use Send to TikTok inbox and declare it in TikTok.");
 }
 async function contentInit(env:Env,options:TikTokPostOptions,urls:string[]) {
   const token=await tiktokAccessToken(env,options.mode==="DIRECT_POST"?"video.publish":"video.upload");
@@ -118,6 +118,17 @@ export async function startTikTokContentTransfer(
   // Atomic and irreversible claim BEFORE creating public share links or
   // calling TikTok prevents concurrent duplicate publishes.
   const when = await claimTikTokTransfer(env.DB, postId, expectedVersion, JSON.stringify(refs), actor, options.mode, options.mediaType);
+  return executeClaimedTikTokTransfer(env, postId, actor, options, refs, when);
+}
+
+/**
+ * Send an already-claimed transfer. The claim row is the duplicate barrier:
+ * it exists before any media grant or TikTok call, and an uncertain outcome
+ * is recorded for human reconciliation, never retried automatically.
+ */
+export async function executeClaimedTikTokTransfer(
+  env:Env,postId:string,actor:string,options:TikTokPostOptions,refs:string[],when:string,
+):Promise<TikTokInboxTransfer> {
   try {
     const urls:string[]=[];
     for(const ref of refs)urls.push(await createTikTokMediaGrant(env,postId,ref,

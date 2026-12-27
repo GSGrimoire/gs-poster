@@ -4,11 +4,14 @@ import { FACEBOOK_DUE_FROM, facebookClaimCutoff, processFacebookUploadBatch } fr
 import { INSTAGRAM_WORK_EXISTS, instagramConfigured, processInstagramBatch } from "./instagram-publish.ts";
 import { publishDueBluesky } from "./publish.ts";
 import { runThreadsCron } from "./threads-publish.ts";
+import { processTikTokBatch } from "./tiktok-direct.ts";
 
 const HAS_SCHEDULED_WORK = `SELECT (
   EXISTS (SELECT 1 ${FACEBOOK_DUE_FROM})
   OR EXISTS (SELECT 1 ${BLUESKY_DUE_FROM})
   OR (? = 1 AND (${INSTAGRAM_WORK_EXISTS}))
+  OR EXISTS (SELECT 1 FROM tiktok_jobs WHERE due_at <= ?
+    AND (status = 'scheduled' OR (status = 'preparing' AND (lease_until IS NULL OR lease_until < ?))))
 ) AS has_work`;
 
 export async function processScheduledWork(env: Env): Promise<void> {
@@ -21,6 +24,10 @@ export async function processScheduledWork(env: Env): Promise<void> {
     catch { failed = true; console.error("Bluesky scheduled batch failed."); }
     try { await processInstagramBatch(env); }
     catch { failed = true; console.error("Instagram scheduled batch failed."); }
+    // TikTok Direct Post has no native scheduling: cron fires approved jobs
+    // at their time. The probe above includes due TikTok jobs.
+    try { await processTikTokBatch(env); }
+    catch { failed = true; console.error("TikTok scheduled batch failed."); }
   }
   // Threads runs on every tick, outside the idle probe: it also renews the
   // Threads sign-in, which must not wait for a due post. Renewal and
@@ -31,14 +38,14 @@ export async function processScheduledWork(env: Env): Promise<void> {
   if (failed) throw new Error("One or more scheduled publication batches failed.");
 }
 
-/** False only when the probe proves there is no Facebook, Bluesky or Instagram work. */
+/** False only when the probe proves there is no Facebook, Bluesky, Instagram or TikTok work. */
 async function hasDueWork(env: Env): Promise<boolean> {
   const now = new Date();
   const iso = now.toISOString();
   try {
     const pending = await env.DB.prepare(HAS_SCHEDULED_WORK)
       .bind(facebookClaimCutoff(now), blueskyClaimCutoff(iso), iso, Number(instagramConfigured(env)),
-        iso, iso, iso, iso).first<number>("has_work");
+        iso, iso, iso, iso, iso, iso).first<number>("has_work");
     return pending !== 0;
   } catch {
     // A fresh or older database may lack a table or column. The existing

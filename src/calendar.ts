@@ -296,7 +296,7 @@ export function renderCalendar(env: Env, posts: Post[], csrf: string, week: stri
       const title = p.label || p.release || caption.slice(0,50) || "Untitled post";
       const platforms = (p.facebook_enabled ? '<span class="platform-icon" title="Facebook" aria-label="Facebook">f</span>' : '') +
         (p.bluesky ? '<span class="platform-icon sky" title="Bluesky" aria-label="Bluesky">🦋</span>' : '') +
-        (p.tiktok_enabled ? '<span class="platform-icon tiktok" title="TikTok, manual transfer" aria-label="TikTok">♪</span>' : '');
+        (p.tiktok_enabled ? '<span class="platform-icon tiktok" title="TikTok" aria-label="TikTok">♪</span>' : '');
       const url = calendarThumbnail(p);
       const thumb = url ? '<img class="cal-thumb" src="' + esc(url) + '" alt="" loading="lazy">' : '';
       const tip = '<span class="cal-tooltip"><strong>' + esc(title) + '</strong><br>' + esc(p.status) +

@@ -15,7 +15,7 @@ import { NEW_DRAFT_JS } from "./new-draft-client.ts";
 import { CHAT_UPLOAD_JS } from "./chat-upload.ts";
 import { publicPage } from "./public-pages.ts";
 import { TIKTOK_CONNECT_JS, tiktokCallback, tiktokSettings, tiktokSettingsAction } from "./tiktok-web.ts";
-import { tiktokConnection } from "./tiktok.ts";
+import { getTikTokCreatorOptions, tiktokConnection, type TikTokCreatorOptions } from "./tiktok.ts";
 import { tiktokOptionsPage, TIKTOK_DIRECT_POST_VISIBLE } from "./tiktok-options.ts";
 import { serveTikTokMedia } from "./tiktok-media.ts";
 import { THREADS_CONNECT_JS, threadsCallback, threadsSettings, threadsSettingsAction } from "./threads-web.ts";
@@ -61,6 +61,8 @@ import { formatLocal, localToUtc, toLocalInput } from "./time.ts";
 import { checkMessage, checkWhen, mediaLooksPending } from "./validate.ts";
 import { decideReleaseTime, earliestValidTime, minLeadFor, EDITOR_BUFFER_MS } from "./schedule.ts";
 import { sendTikTokOnApproval, tiktokReleasePlan } from "./tiktok-release.ts";
+import { cancelTikTokJob, closeAmbiguousTikTokJob, getTikTokJob, queueTikTokDirectOnApproval,
+  retryTikTokJob, tiktokFreezeProblem, tiktokJobCard, tiktokJobPending, type TikTokDirectChoices } from "./tiktok-direct.ts";
 import { renderXCard, xAvailable, X_SHARE_JS } from "./x-share.ts";
 import { renderGroupSuggestions } from "./group-suggestions.ts";
 
@@ -163,7 +165,7 @@ export async function handleWeb(req: Request, env: Env): Promise<Response> {
 
   const ttOptions=/^\/post\/(p_[a-z0-9]+)\/tiktok-options$/.exec(path);
   if(ttOptions && req.method==="GET") return tiktokOptionsPage(env,session,ttOptions[1]);
-  const m = /^\/post\/(p_[a-z0-9]+)(?:\/(save|approve|reject|cancel|redraft|delete-draft|return-to-drafts|retry-bluesky|retry-facebook|resume-facebook|abandon-facebook|reconcile-facebook|reconcile-stuck|reschedule|edit-caption|restore-cancelled|tiktok-upload|tiktok-status|tiktok-send|tiktok-clear|tiktok-redraft|instagram-cancel|instagram-retry|instagram-close|threads-cancel|threads-retry|threads-close|x-opened))?$/.exec(path);
+  const m = /^\/post\/(p_[a-z0-9]+)(?:\/(save|approve|reject|cancel|redraft|delete-draft|return-to-drafts|retry-bluesky|retry-facebook|resume-facebook|abandon-facebook|reconcile-facebook|reconcile-stuck|reschedule|edit-caption|restore-cancelled|tiktok-upload|tiktok-status|tiktok-send|tiktok-clear|tiktok-redraft|tiktok-direct-cancel|tiktok-direct-retry|tiktok-direct-close|instagram-cancel|instagram-retry|instagram-close|threads-cancel|threads-retry|threads-close|x-opened))?$/.exec(path);
   if (m) {
     const [, id, action] = m;
     if (!action && req.method === "GET") return postPage(env, session, id, {});
@@ -596,10 +598,11 @@ async function postPage(env: Env, session: Session, id: string, state: PageState
   const xCard = renderXCard(p, csrf, env.TIMEZONE);
 
 
+  const ttJob = await getTikTokJob(env.DB, p.id);
   const igJob = await getInstagramJob(env.DB, p.id);
   const thJob = await getThreadsJob(env.DB, p.id);
   const localTime = (iso: string) => formatLocal(new Date(iso), env.TIMEZONE);
-  let actions = instagramJobCard(igJob, p.id, csrf, localTime) + threadsJobCard(thJob, p.id, csrf, localTime);
+  let actions = instagramJobCard(igJob, p.id, csrf, localTime) + threadsJobCard(thJob, p.id, csrf, localTime) + tiktokJobCard(ttJob, p.id, csrf, localTime);
   const postVideo=ttMedia.video;
   if ((postVideo||ttMedia.images.length) && p.tiktok_enabled && !tiktokConn) {
     actions += actionWarning("Connect TikTok to send this draft", "/tiktok/settings", "e");
@@ -612,18 +615,18 @@ async function postPage(env: Env, session: Session, id: string, state: PageState
     if((!tiktokTransfer||ttRetry) && !inEditor && ["draft","scheduled","published"].includes(p.status)) actions += `<div class="step-card">
       <div class="eyebrow">TikTok | ${ttRetry?"Fix the cause, then send again":"Ready for review"}</div>
       <h3 style="margin:8px 0">${TIKTOK_DIRECT_POST_VISIBLE?"Choose your TikTok publishing path":"Send to your TikTok inbox"}</h3>
-      <p class="hint">Review the ${ttMedia.video?"video":"carousel"} before sending it to your TikTok inbox${TIKTOK_DIRECT_POST_VISIBLE?" or starting a private Direct Post test":""}. Sending needs your approval PIN. The calendar time does not trigger TikTok publication; you finish and publish in the TikTok app.</p>
+      <p class="hint">Review the ${ttMedia.video?"video":"carousel"} before sending it to your TikTok inbox or Direct Posting it privately now. Sending needs your approval PIN. This separate step does not wait for the calendar time; scheduled Direct Post is approved from the draft editor.</p>
       <p><a class="btn" href="/post/${p.id}/tiktok-options">${TIKTOK_DIRECT_POST_VISIBLE?"Review TikTok posting options":"Review and send to TikTok inbox"}</a></p>
     </div>`;
     if (tiktokTransfer) {
-      actions += `<div class="card"><h2>TikTok inbox transfer</h2>
+      actions += `<div class="card"><h2>${tiktokTransfer.post_mode==="DIRECT_POST"?"TikTok Direct Post transfer":"TikTok inbox transfer"}</h2>
         <p>Status: <strong>${esc(tiktokTransfer.status.replaceAll("_"," "))}</strong></p>
         ${tiktokTransfer.error ? `<p class="notice err">${esc(tiktokTransfer.error)}</p>` : ""}
         <p class="hint">${tiktokTransfer.status==="rejected"?"TikTok refused this attempt and returned no publish ID. Fix the cause above, then use the TikTok posting options again.":
           tiktokTransfer.status==="cleared"?"You cleared this attempt after checking TikTok. GS Poster has no confirmation from TikTok. You can send it again; if a copy shows up on TikTok later, delete the duplicate there.":
           tiktokTransfer.status==="needs_review"?"The outcome is uncertain. Check TikTok before doing anything else.":
           tiktokTransfer.status==="failed"?"TikTok reported this attempt failed. Review the error before trying again.":
-          tiktokTransfer.post_mode==="DIRECT_POST"?"TikTok is processing a private Direct Post.":"Open TikTok to finish editing and publishing if this was an inbox transfer."}</p>
+          tiktokTransfer.post_mode==="DIRECT_POST"?"TikTok is processing a private Direct Post. After it lands, change it to Everyone in TikTok.":"Open TikTok to finish editing and publishing if this was an inbox transfer."}</p>
         ${tiktokTransfer.status==="needs_review"&&!tiktokTransfer.publish_id?`<form method="post" action="/post/${p.id}/tiktok-clear">
           ${hidden}<p class="hint">TikTok never returned a publish ID for this attempt. Check your TikTok inbox, drafts and profile first.</p>
           <label><input type="checkbox" name="confirmed_not_on_tiktok" value="1" required> I checked TikTok and this ${tiktokTransfer.media_type==="VIDEO"?"video":"carousel"} is not there.</label>
@@ -650,10 +653,11 @@ async function postPage(env: Env, session: Session, id: string, state: PageState
     // A TikTok transfer that may have reached TikTok keeps its post: the
     // transfer record is the only local evidence. Only a definitively
     // nothing-sent attempt (rejected/cleared, no publish ID) allows delete.
-    const ttBlocking = !!tiktokTransfer &&
-      !((tiktokTransfer.status === "rejected" || tiktokTransfer.status === "cleared") && !tiktokTransfer.publish_id);
+    const ttBlocking = (!!tiktokTransfer &&
+      !((tiktokTransfer.status === "rejected" || tiktokTransfer.status === "cleared") && !tiktokTransfer.publish_id)) ||
+      (!!ttJob && ttJob.status !== "cancelled");
     if (ttBlocking) {
-      actions += `<div class="card"><p>This ${p.status === "rejected" ? "rejected post" : "draft"} cannot be deleted yet: a TikTok transfer for it is recorded as <strong>${esc(tiktokTransfer!.status.replaceAll("_", " "))}</strong>, so the media may already be in your TikTok inbox. Resolve it in the TikTok card above first (check TikTok, and clear or finish the attempt there); deleting now would erase the only record of that send.</p></div>`;
+      actions += `<div class="card"><p>This ${p.status === "rejected" ? "rejected post" : "draft"} cannot be deleted yet: ${ttJob && ttJob.status !== "cancelled" ? `a TikTok Direct Post job is <strong>${esc(ttJob.status)}</strong>. Cancel or close it with your PIN in the TikTok card first` : `a TikTok transfer for it is recorded as <strong>${esc(tiktokTransfer!.status.replaceAll("_", " "))}</strong>, so the media may already be on TikTok. Resolve it in the TikTok card above first`}; deleting now would erase the only record of that approval or send.</p></div>`;
     } else {
       actions += `<form method="post" action="/post/${p.id}/delete-draft" class="card">${hidden}
       <p>Deleting removes this ${p.status === "rejected" ? "rejected post" : "draft"} from GS Poster. Nothing is sent anywhere. It cannot be undone.</p>
@@ -674,10 +678,17 @@ async function postPage(env: Env, session: Session, id: string, state: PageState
       ...(bs ? checkBluesky(bs).map((x) => ({ platform: "bluesky" as const, message: "Bluesky: " + x })) : []),
       ...(timeProblem ? [{ message: timeProblem }] : []),
     ];
+    let tiktokCreator: TikTokCreatorOptions | null = null;
+    let tiktokCreatorError = "";
+    if (p.tiktok_enabled && p.tiktok_mode === "direct" && tiktokConn?.scopes.split(",").includes("video.publish")) {
+      try { tiktokCreator = await getTikTokCreatorOptions(env); }
+      catch (e) { tiktokCreatorError = e instanceof Error ? e.message : "TikTok creator information unavailable."; }
+    }
     const editor = renderDraftEditor({
       post: p, csrf, tz: env.TIMEZONE, whenText: whenText(env, p, tiktokState), error: state.error, notice: state.notice,
       checksHtml: checkList, releaseProblems, mediaPanel: draftMediaPanel(p, csrf), tiktokCard: actions, xCard,
-      tiktokPlan: tiktokReleasePlan(p, tiktokConn, tiktokTransfer),
+      tiktokPlan: tiktokReleasePlan(p, tiktokConn, tiktokTransfer, ttJob),
+      tiktokCreator, tiktokCreatorError,
       instagramPlan: instagramReleasePlan(env, p, igJob),
       threadsPlan: await threadsReleasePlan(env, p, thJob),
       mediaLooksPending: p.facebook_enabled && !p.images.length && !p.video && mediaLooksPending(p.label, p.release),
@@ -852,7 +863,7 @@ async function postPage(env: Env, session: Session, id: string, state: PageState
     <div class="card preview">
       <div class="meta">${statusChip(p, tiktokState)}${p.label ? `<strong>${esc(p.label)}</strong>` : ""}${p.release ? `<span>${esc(p.release)}</span>` : ""}<span>${esc(whenText(env, p, tiktokState))}</span>${p.permalink ? `<a href="${esc(p.permalink)}" rel="noreferrer">view on Facebook</a>` : ""}
         ${p.bluesky?.permalink ? `<a href="${esc(p.bluesky.permalink)}" rel="noreferrer">view on Bluesky</a>` : ""}
-        <span>${esc(p.facebook_enabled ? "Facebook" : "")} ${p.bluesky ? "Bluesky: " + esc(p.bluesky.status) : ""} ${p.tiktok_enabled ? "TikTok inbox (manual publishing)" : ""}</span></div>
+        <span>${esc(p.facebook_enabled ? "Facebook" : "")} ${p.bluesky ? "Bluesky: " + esc(p.bluesky.status) : ""} ${p.tiktok_enabled ? (p.tiktok_mode === "direct" ? "TikTok Direct Post (private)" : "TikTok inbox (manual publishing)") : ""}</span></div>
       <style>.platform-preview-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,260px),1fr));gap:14px}
         .platform-preview{background:var(--bg);border:1px solid var(--line);border-radius:12px;padding:14px;min-width:0}
         .platform-preview .thumbs img{width:82px;height:106px;object-fit:cover}
@@ -1049,7 +1060,8 @@ async function postAction(req: Request, env: Env, session: Session, id: string, 
     if (parsed.errors.length || !parsed.next)
       return fail("Not saved: " + parsed.errors.join(" "), 400);
     const frozen = instagramFreezeProblem(await getInstagramJob(env.DB, id), current, parsed.next)
-      ?? threadsFreezeProblem(await getThreadsJob(env.DB, id), current, parsed.next);
+      ?? threadsFreezeProblem(await getThreadsJob(env.DB, id), current, parsed.next)
+      ?? tiktokFreezeProblem(await getTikTokJob(env.DB, id), current, parsed.next);
     if (frozen) return fail("Not saved: " + frozen, 409);
     const saved = await saveEditorDraft(env.DB, id, version, parsed.next, parsed.bluesky ?? null, parsed.instagram ?? null, parsed.threads ?? null);
     if (!saved) return fail("This draft changed while saving. Your edits were not saved. Reload and edit again.", 409);
@@ -1074,6 +1086,8 @@ async function postAction(req: Request, env: Env, session: Session, id: string, 
       ? "This post is approved for Instagram and may still publish, so it cannot be rejected. Cancel Instagram with your PIN in the Instagram card first."
       : threadsPending(await getThreadsJob(env.DB, id))
       ? "This post is approved for Threads and may still publish, so it cannot be rejected. Cancel Threads with your PIN in the Threads card first."
+      : tiktokJobPending(await getTikTokJob(env.DB, id))
+      ? "This post is approved for TikTok Direct Post and may still publish, so it cannot be rejected. Cancel TikTok with your PIN in the TikTok card first."
       : "Only drafts can be rejected." }, 409);
   }
   // All publication, cancellation and failed-target recovery require the PIN
@@ -1167,6 +1181,23 @@ async function postAction(req: Request, env: Env, session: Session, id: string, 
         ? postPage(env, session, id, { notice: "Threads job closed. Nothing was sent. You can approve the draft for Threads again." })
         : postPage(env, session, id, { error: "This Threads job has no unclear result to close. Reload." }, 409);
     }
+    if (action === "tiktok-direct-cancel") {
+      return await cancelTikTokJob(env, id, session.login)
+        ? postPage(env, session, id, { notice: "TikTok Direct Post stopped. Nothing was sent to TikTok." })
+        : postPage(env, session, id, { error: "TikTok Direct Post could not be stopped: it is posting now, already finished, or its result is unclear. Reload." }, 409);
+    }
+    if (action === "tiktok-direct-retry") {
+      return await retryTikTokJob(env, id, session.login)
+        ? postPage(env, session, id, { notice: "TikTok Direct Post will try again within a few minutes." })
+        : postPage(env, session, id, { error: "Only a TikTok Direct Post that definitely sent nothing can be retried. Check the TikTok card." }, 409);
+    }
+    if (action === "tiktok-direct-close") {
+      if (form.get("confirmed_not_on_tiktok") !== "1")
+        return postPage(env, session, id, { error: "Confirm you checked TikTok and the post is not there." }, 400);
+      return await closeAmbiguousTikTokJob(env, id, session.login)
+        ? postPage(env, session, id, { notice: "TikTok Direct Post attempt closed. Nothing new was sent. You can approve the draft again." })
+        : postPage(env, session, id, { error: "This TikTok Direct Post has no unclear result to close. Reload." }, 409);
+    }
     if (action === "tiktok-send") {
       if(form.get("confirm_tiktok")!=="1")
         return postPage(env,session,id,{error:"Confirm TikTok transfer consent."},400);
@@ -1179,14 +1210,22 @@ async function postAction(req: Request, env: Env, session: Session, id: string, 
       if(mode!=="MEDIA_UPLOAD"&&mode!=="DIRECT_POST"||
          mediaType!=="PHOTO"&&mediaType!=="VIDEO")
         return postPage(env,session,id,{error:"Invalid TikTok publishing option."},400);
+      if(mode==="DIRECT_POST"&&form.get("commercial_disclosure")==="1"&&
+         form.get("brand_organic")!=="1"&&form.get("brand_content")!=="1")
+        return postPage(env,session,id,{error:"You turned on commercial content disclosure, so tick Your brand, Paid partnership, or both. Or turn disclosure off."},400);
+      if(mode==="DIRECT_POST"&&form.get("commercial_disclosure")!=="1"&&
+         (form.get("brand_organic")==="1"||form.get("brand_content")==="1"))
+        return postPage(env,session,id,{error:"Turn on commercial content disclosure before choosing Your brand or Paid partnership."},400);
       const options:TikTokPostOptions={
         mode,mediaType,caption:String(form.get("tiktok_caption")||""),
         title:String(form.get("tiktok_title")||""),
         privacy:String(form.get("privacy_level")||""),
-        disableComment:form.get("disable_comment")==="1",
-        disableDuet:form.get("disable_duet")==="1",
-        disableStitch:form.get("disable_stitch")==="1",
-        autoMusic:form.get("auto_music")==="1",
+        // Interaction toggles start off; ticking allows. Account settings win
+        // in startTikTokContentTransfer's fresh creator-info check.
+        disableComment:form.get("allow_comment")!=="1",
+        disableDuet:form.get("allow_duet")!=="1",
+        disableStitch:form.get("allow_stitch")!=="1",
+        autoMusic:mediaType==="PHOTO"&&form.get("auto_music")==="1",
         brandOrganic:form.get("brand_organic")==="1",
         brandContent:form.get("brand_content")==="1",
         aiGenerated:form.get("is_aigc")==="1",
@@ -1339,14 +1378,29 @@ async function postAction(req: Request, env: Env, session: Session, id: string, 
     }
     const facebook = current.facebook_enabled && form.get("target_facebook") === "1";
     const blueskySelected = !!current.bluesky && form.get("target_bluesky") === "1";
-    // TikTok in the same approval (#61 point 5): one inbox transfer of the
-    // saved TikTok media, sent now. Checked here, before anything is sent.
+    // TikTok in the same approval (#61 point 5, mode choice #149): inbox is
+    // one transfer sent now; Direct Post only queues a frozen job for cron
+    // at the approved time. Checked here, before anything is sent.
     const tiktokSelected = !!current.tiktok_enabled && form.get("target_tiktok") === "1";
     const ttPlan = tiktokSelected
-      ? tiktokReleasePlan(current, await tiktokConnection(env.DB), await getTikTokInboxTransfer(env.DB, id)) : null;
+      ? tiktokReleasePlan(current, await tiktokConnection(env.DB),
+          await getTikTokInboxTransfer(env.DB, id), await getTikTokJob(env.DB, id)) : null;
     if (ttPlan && !ttPlan.ok) return postPage(env, session, id, { error: "TikTok: " + ttPlan.reason }, 400);
     if (tiktokSelected && form.get("confirm_tiktok") !== "1")
-      return postPage(env, session, id, { error: "Confirm that TikTok gets the media now, in your inbox, and that you have the rights to it." }, 400);
+      return postPage(env, session, id, { error: ttPlan?.ok && ttPlan.mode === "direct"
+        ? "Confirm that GS Poster may Direct Post this privately to TikTok and that you have the rights to it."
+        : "Confirm that TikTok gets the media now, in your inbox, and that you have the rights to it." }, 400);
+    const ttDirectChoices: TikTokDirectChoices | null = ttPlan?.ok && ttPlan.mode === "direct" ? {
+      privacy: String(form.get("tiktok_privacy") || ""),
+      allowComment: form.get("tiktok_allow_comment") === "1",
+      allowDuet: form.get("tiktok_allow_duet") === "1",
+      allowStitch: form.get("tiktok_allow_stitch") === "1",
+      commercialDisclosure: form.get("tiktok_commercial") === "1",
+      brandOrganic: form.get("tiktok_brand_organic") === "1",
+      brandContent: form.get("tiktok_brand_content") === "1",
+      autoMusic: form.get("tiktok_auto_music_release") === "1",
+      aiGenerated: form.get("is_aigc") === "1",
+    } : null;
     const instagramSelected = !!current.instagram && form.get("target_instagram") === "1";
     if (instagramSelected) {
       const igPlan = instagramReleasePlan(env, current, await getInstagramJob(env.DB, id));
@@ -1384,8 +1438,10 @@ async function postAction(req: Request, env: Env, session: Session, id: string, 
     // A null time is "post now" and stays null. A too-close time is moved only
     // when the owner ticked the opt-in rollover box on THIS approval (#61); the
     // moved time is written by the same version-fenced claim below.
-    // TikTok alone ignores the calendar time: the inbox transfer is immediate.
-    const saved: Date | null = current.scheduled_at && (facebook || blueskySelected || instagramSelected || threadsSelected) ? new Date(current.scheduled_at) : null;
+    // TikTok inbox alone ignores the calendar time: the transfer is immediate.
+    // TikTok Direct Post follows the calendar time through its cron job.
+    const ttDirect = !!(ttPlan?.ok && ttPlan.mode === "direct");
+    const saved: Date | null = current.scheduled_at && (facebook || blueskySelected || instagramSelected || threadsSelected || ttDirect) ? new Date(current.scheduled_at) : null;
     const lead = { facebook, photos: current.images.length };
     const decision = decideReleaseTime(saved, new Date(), lead, form.get("auto_rollover") === "1");
     if (!decision.ok) return postPage(env, session, id, {
@@ -1452,7 +1508,7 @@ async function postAction(req: Request, env: Env, session: Session, id: string, 
     // is retried: a second click cannot resend TikTok (claimed row) or
     // re-approve Facebook (no longer a draft).
     const outcomes: { ok: boolean; text: string }[] = [];
-    if (ttPlan?.ok) {
+    if (ttPlan?.ok && ttPlan.mode === "inbox") {
       try {
         await sendTikTokOnApproval(env, ttPlan, id, current.updated_at, session.login, form.get("is_aigc") === "1");
         outcomes.push({ ok: true, text: `TikTok: ${ttPlan.type === "VIDEO" ? "video" : ttPlan.count + "-photo carousel"} sent to your TikTok inbox now. Finish and publish it in the TikTok app.` });
@@ -1460,10 +1516,22 @@ async function postAction(req: Request, env: Env, session: Session, id: string, 
         outcomes.push({ ok: false, text: "TikTok: " + (error instanceof Error ? error.message : String(error)) + " See the TikTok card for the safe next step." });
       }
     }
-    // A standalone TikTok record can leave Drafts after the transfer result
-    // is recorded. Enabled siblings keep their own approval state even when
-    // the owner chose to send only to TikTok on this submission.
-    if (ttPlan?.ok && !facebook && !blueskySelected && !instagramSelected && !threadsSelected)
+    // Direct Post is queued, not sent: cron publishes it privately at the
+    // approved time. Queued before the Facebook/Bluesky claim, fenced on
+    // the same saved version, like Instagram and Threads.
+    if (ttPlan?.ok && ttDirectChoices) {
+      try {
+        const job = await queueTikTokDirectOnApproval(env, id, current.updated_at,
+          when ?? new Date(), session.login, ttDirectChoices);
+        outcomes.push({ ok: true, text: `TikTok: approved for Direct Post ${when ? "at " + formatLocal(new Date(job.due_at), env.TIMEZONE) : "within a few minutes"}. It lands as a private Only me post; your TikTok account must be private when it posts, then change it to Everyone in TikTok. Progress shows in the TikTok card.` });
+      } catch (error) {
+        outcomes.push({ ok: false, text: "TikTok: " + (error instanceof Error ? error.message : String(error)) });
+      }
+    }
+    // A standalone TikTok inbox record can leave Drafts after the transfer
+    // result is recorded. Enabled siblings keep their own approval state
+    // even when the owner chose to send only to TikTok on this submission.
+    if (ttPlan?.ok && ttPlan.mode === "inbox" && !facebook && !blueskySelected && !instagramSelected && !threadsSelected)
       await markTikTokInboxApproved(env.DB, id, current.updated_at);
     // Instagram is queued, not sent: cron publishes it at the approved time.
     // Queued before the Facebook/Bluesky claim, fenced on the same saved version.
