@@ -511,7 +511,7 @@ export function renderDraftEditor(v: EditorView): string {
           <p class="tt-now" role="note"><strong>Direct Post ${p.scheduled_at ? "at " + esc(v.whenText) : "within a few minutes of approval"}</strong>, as a private Only me post. This TikTok app is not audited, so TikTok only allows private Direct Posts and your TikTok account must be set to private when it posts. After it lands, change the post to Everyone in TikTok. Choose Send to TikTok inbox instead when you want a specific sound or to finish the post in the app.</p>
           ${creator ? `<p class="hint">Posting to <strong>${esc(creator.creator_nickname)} (${esc(creator.creator_username)})</strong>.</p>
           <label for="tt-privacy">Privacy (choose one, no default)</label>
-          <select id="tt-privacy" name="tiktok_privacy" required>
+          <select id="tt-privacy" name="tiktok_privacy" required data-tt-required>
             <option value="" selected>Choose privacy</option>${privacyOptions}
           </select>
           <label><input type="checkbox" name="tiktok_allow_comment" value="1"${creator.comment_disabled ? " disabled" : ""}> Allow comments${creator.comment_disabled ? " (disabled in your TikTok settings)" : ""}</label>
@@ -1701,7 +1701,7 @@ export const DRAFT_EDITOR_JS = INSTAGRAM_PLAN_JS + String.raw`
   if (ttToggle) {
     const sync = () => {
       document.querySelector("[data-tt-details]").hidden = !ttToggle.checked;
-      document.querySelector("[data-tt-required]").required = ttToggle.checked;
+      document.querySelectorAll("[data-tt-required]").forEach(el => { el.required = ttToggle.checked; });
     };
     ttToggle.addEventListener("change", sync);
     sync();

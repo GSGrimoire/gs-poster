@@ -164,7 +164,7 @@ test("PIN approval queues scheduled direct, cron fires once at due time, no dupl
   const p=await ttDraft("direct",3);
   const r=await approveDirect(p);
   const html=await r.text();
-  assert.equal(r.status,200,html.slice(0,600));
+  assert.equal(r.status,200,html.match(/notice err" role="alert">([^<]+)/)?.[1]??html.slice(0,600));
   assert.match(html,/approved for Direct Post at/);
   assert.match(html,/private Only me post/);
   assert.equal(initCalls().length,0,"approval queues, it does not send");
@@ -254,4 +254,112 @@ test("cancel stops a waiting job and releases the delete guard",async()=>{
   await cron(new Date(Date.now()+9*3600e3));
   assert.equal(initCalls().length,0,"cancelled job never sends");
   assert.equal(await deletePost(db,p.id,["draft","rejected"]),true);
+});
+
+test("P1-1 retryable FAILED transfer: approval queues and cron resends once",async()=>{
+  await reset();await connectTikTok();
+  const p=await ttDraft("direct",0);
+  await db.prepare("UPDATE posts SET scheduled_at=NULL WHERE id=?").bind(p.id).run();
+  const now=new Date().toISOString();
+  await db.prepare(`INSERT INTO tiktok_inbox_transfers(post_id,status,publish_id,media_ref,created_at,updated_at,sent_by,error,remote_status,post_mode,media_type,failure_code)
+    VALUES(?,'failed','p_old_failed','[]',?,?, 'GSGrimoire','x','FAILED','DIRECT_POST','PHOTO','photo_pull_failed')`)
+    .bind(p.id,now,now).run();
+  const fresh=(await getPost(db,p.id))!;
+  assert.equal((await approveDirect(fresh)).status,200);
+  await cron();
+  assert.equal(initCalls().length,1,"cron must not reject a retryable transfer as ambiguous");
+  assert.equal((await getTikTokJob(db,p.id))!.status,"done");
+  // Job retry path accepts the same retryable definition.
+  const q=await ttDraft("direct",0);
+  await db.prepare("UPDATE posts SET scheduled_at=NULL WHERE id=?").bind(q.id).run();
+  assert.equal((await approveDirect((await getPost(db,q.id))!)).status,200);
+  await db.prepare(`INSERT INTO tiktok_inbox_transfers(post_id,status,publish_id,media_ref,created_at,updated_at,sent_by,error,remote_status,post_mode,media_type,failure_code)
+    VALUES(?,'failed','p_old_failed2','[]',?,?, 'GSGrimoire','x','FAILED','DIRECT_POST','PHOTO','internal')`)
+    .bind(q.id,now,now).run();
+  await db.prepare("UPDATE tiktok_jobs SET status='failed',ambiguous=0,error='x' WHERE post_id=?").bind(q.id).run();
+  assert.equal(await retryTikTokJob(env(),q.id,"GSGrimoire"),true);
+  await cron();
+  assert.equal((await getTikTokJob(db,q.id))!.status,"done");
+});
+
+test("P1-2 immediate TikTok sends refuse while a direct job exists",async()=>{
+  await reset();await connectTikTok();
+  const p=await ttDraft("direct");
+  assert.equal((await approveDirect(p)).status,200);
+  const fresh=(await getPost(db,p.id))!;
+  const sendNow=await send("/post/"+p.id+"/tiktok-send",{expected_updated_at:fresh.updated_at,
+    confirm_tiktok:"1",confirm_direct:"1",post_mode:"DIRECT_POST",media_type:"PHOTO",
+    privacy_level:"SELF_ONLY",tiktok_title:"Public goblin gallery",pin:PIN});
+  assert.notEqual(sendNow.status,200);
+  assert.match(await sendNow.text(),/already has an approved TikTok Direct Post/);
+  const upload=await send("/post/"+p.id+"/tiktok-upload",{expected_updated_at:fresh.updated_at,
+    confirm_tiktok:"1",pin:PIN});
+  assert.notEqual(upload.status,200);
+  assert.match(await upload.text(),/already has an approved TikTok Direct Post/);
+  const raw=await makeSession(signer,"GSGrimoire");
+  const options=await mf.dispatchFetch(ORIGIN+"/post/"+p.id+"/tiktok-options",
+    {headers:{Cookie:SESSION_COOKIE+"="+raw}});
+  assert.equal(options.status,409);
+  assert.match(await options.text(),/already approved/);
+  assert.equal(initCalls().length,0,"nothing sent immediately");
+  assert.equal((await getTikTokJob(db,p.id))!.status,"scheduled");
+});
+
+test("P1-3 interrupted sending sweeps to unclear; live sending cannot close",async()=>{
+  await reset();await connectTikTok();
+  await db.prepare("UPDATE tiktok_jobs SET status='cancelled' WHERE status IN ('scheduled','preparing')").run();
+  const p=await ttDraft("direct");
+  assert.equal((await approveDirect(p)).status,200);
+  const future=new Date(Date.now()+5*3600e3).toISOString();
+  await db.prepare("UPDATE tiktok_jobs SET status='sending',lease_until=? WHERE post_id=?")
+    .bind(future,p.id).run();
+  assert.equal(await closeAmbiguousTikTokJob(env(),p.id,"GSGrimoire"),false,"live send cannot close");
+  const callsBefore=initCalls().length;
+  await cron(new Date(Date.now()+4*3600e3));
+  assert.equal((await getTikTokJob(db,p.id))!.status,"sending","live send left alone");
+  assert.equal(initCalls().length,callsBefore);
+  const past=new Date(Date.now()+3*3600e3).toISOString();
+  await db.prepare("UPDATE tiktok_jobs SET lease_until=? WHERE post_id=?").bind(past,p.id).run();
+  await cron(new Date(Date.now()+4*3600e3));
+  const job=(await getTikTokJob(db,p.id))!;
+  assert.equal(job.status,"failed");
+  assert.equal(job.ambiguous,true);
+  assert.match(job.error!,/may or may not be on TikTok/);
+  assert.equal(initCalls().length,callsBefore,"interrupted send never resent");
+  assert.equal(await retryTikTokJob(env(),p.id,"GSGrimoire"),false);
+  assert.equal(await closeAmbiguousTikTokJob(env(),p.id,"GSGrimoire"),true);
+});
+
+test("P1-4 mixed approval validation failure approves nothing",async()=>{
+  await reset();await connectTikTok();
+  for(const extra of [{},{tiktok_privacy:"SELF_ONLY",tiktok_commercial:"1"}]){
+    const images=[1,2].map(i=>"upload://"+hex(++seq*10+i)+".png");
+    const p=await createPost(db,{message:MSG,label:"Mixed",tiktok_title:"Public goblin gallery",
+      release:"NPC",images,tiktok_images:images,video:null,created_by:"test",
+      scheduled_at:new Date(Date.now()+3*3600e3).toISOString(),
+      facebook_enabled:true,tiktok_enabled:true,tiktok_mode:"direct",bluesky:null} as any);
+    const r=await send("/post/"+p.id+"/approve",{expected_updated_at:p.updated_at,
+      target_facebook:"1",target_tiktok:"1",confirm_tiktok:"1",pin:PIN,...extra});
+    assert.equal(r.status,400);
+    assert.match(await r.text(),/Nothing was approved for any platform/);
+    const saved=(await getPost(db,p.id))!;
+    assert.equal(saved.status,"draft","sibling approval must not proceed");
+    assert.equal(saved.approved_at,null);
+    assert.equal(await getTikTokJob(db,p.id),null);
+  }
+  assert.equal(initCalls().length,0);
+});
+
+test("P1-5 standalone scheduled direct is not reclassified as inbox on page load",async()=>{
+  await reset();await connectTikTok();
+  const p=await ttDraft("direct",0);
+  await db.prepare("UPDATE posts SET scheduled_at=NULL WHERE id=?").bind(p.id).run();
+  assert.equal((await approveDirect((await getPost(db,p.id))!)).status,200);
+  await cron();
+  assert.equal((await getTikTokJob(db,p.id))!.status,"done");
+  const html=await page(p.id);
+  assert.match(html,/TikTok Direct Post/);
+  const saved=(await getPost(db,p.id))!;
+  assert.equal(saved.status,"draft","inbox reconciliation must not move a direct post");
+  assert.equal(saved.approved_at,null);
 });

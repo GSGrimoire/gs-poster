@@ -62,7 +62,7 @@ import { checkMessage, checkWhen, mediaLooksPending } from "./validate.ts";
 import { decideReleaseTime, earliestValidTime, minLeadFor, EDITOR_BUFFER_MS } from "./schedule.ts";
 import { sendTikTokOnApproval, tiktokReleasePlan } from "./tiktok-release.ts";
 import { cancelTikTokJob, closeAmbiguousTikTokJob, getTikTokJob, queueTikTokDirectOnApproval,
-  retryTikTokJob, tiktokFreezeProblem, tiktokJobCard, tiktokJobPending, type TikTokDirectChoices } from "./tiktok-direct.ts";
+  retryTikTokJob, tiktokFreezeProblem, validateTikTokDirectApproval, tiktokJobCard, tiktokJobPending, type TikTokDirectChoices } from "./tiktok-direct.ts";
 import { renderXCard, xAvailable, X_SHARE_JS } from "./x-share.ts";
 import { renderGroupSuggestions } from "./group-suggestions.ts";
 
@@ -876,7 +876,7 @@ async function postPage(env: Env, session: Session, id: string, state: PageState
       ${p.tiktok_enabled ? `<section class="platform-preview" aria-label="TikTok review">
         <h3>TikTok</h3><p class="caption">${esc(p.tiktok_caption ?? p.message)}</p>
         ${ttMedia.video?videoPreview("tiktok"):ttThumbs}
-        <p class="hint">${ttMedia.video?"Video":ttMedia.images.length+" images"} | manual transfer only</p></section>`:""}
+        <p class="hint">${ttMedia.video?"Video":ttMedia.images.length+" images"} | inbox on approval, or scheduled private Direct Post</p></section>`:""}
       ${p.instagram ? `<section class="platform-preview" aria-label="Instagram preparation">
         <h3>Instagram (manual)</h3><p class="caption">${esc(p.instagram.caption)}</p>
         ${p.instagram.video ? videoPreview("instagram")+
@@ -1502,6 +1502,17 @@ async function postAction(req: Request, env: Env, session: Session, id: string, 
         }
       }
     }
+    // Direct Post choices are validated before anything is sent or queued,
+    // so a TikTok validation failure cannot leave a partial mixed approval
+    // that can no longer be re-approved as a draft.
+    if (ttPlan?.ok && ttDirectChoices) {
+      try { await validateTikTokDirectApproval(env, current, ttDirectChoices); }
+      catch (error) {
+        return postPage(env, session, id,
+          { error: "TikTok: " + (error instanceof Error ? error.message : String(error)) +
+            " Nothing was approved for any platform. Fix this and approve again." }, 400);
+      }
+    }
     // Every check has passed. Send TikTok first, fenced on the same saved
     // version the Facebook/Bluesky claim uses; the transfer row does not change
     // that version. Each platform's outcome is reported on its own and nothing
@@ -1525,7 +1536,11 @@ async function postAction(req: Request, env: Env, session: Session, id: string, 
           when ?? new Date(), session.login, ttDirectChoices);
         outcomes.push({ ok: true, text: `TikTok: approved for Direct Post ${when ? "at " + formatLocal(new Date(job.due_at), env.TIMEZONE) : "within a few minutes"}. It lands as a private Only me post; your TikTok account must be private when it posts, then change it to Everyone in TikTok. Progress shows in the TikTok card.` });
       } catch (error) {
-        outcomes.push({ ok: false, text: "TikTok: " + (error instanceof Error ? error.message : String(error)) });
+        // Queueing happens before every sibling, so aborting here leaves no
+        // partial approval and the draft can be approved again.
+        return postPage(env, session, id,
+          { error: "TikTok: " + (error instanceof Error ? error.message : String(error)) +
+            " Nothing was approved for any platform." }, 409);
       }
     }
     // A standalone TikTok inbox record can leave Drafts after the transfer

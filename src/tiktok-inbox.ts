@@ -76,6 +76,16 @@ export function canRetryTikTokTransfer(transfer: TikTokInboxTransfer): boolean {
       retryableFailures.includes(transfer.failure_code ?? ""));
 }
 
+/** Immediate sends must not bypass an approved scheduled Direct Post job. */
+export async function assertNoTikTokDirectJob(db: D1Database, postId: string): Promise<void> {
+  await ensureTikTokInboxSchema(db);
+  const job = await db.prepare(
+    "SELECT status FROM tiktok_jobs WHERE post_id = ? AND status <> 'cancelled'")
+    .bind(postId).first<{ status: string }>().catch(() => null);
+  if (job) throw new Error("This post already has an approved TikTok Direct Post (" + job.status +
+    "), so it cannot also be sent to TikTok now. Cancel the Direct Post with your PIN in the TikTok card first, then send it immediately if you still want to.");
+}
+
 export async function claimTikTokTransfer(
   db: D1Database, postId: string, expectedVersion: string, media: string, actor: string,
   mode: "MEDIA_UPLOAD" | "DIRECT_POST", mediaType: "PHOTO" | "VIDEO",
@@ -236,6 +246,7 @@ export async function startTikTokInboxTransfer(
      post.status==="rejected")
     throw new Error("This post cannot be transferred in its current state.");
   if(!post.tiktok_enabled)throw new Error("TikTok is not selected for this draft.");
+  await assertNoTikTokDirectJob(env.DB,postId);
   const media=tiktokMedia(post).video;
   if(!media)throw new Error("Attach an MP4 video to the post first.");
   if(!/^upload:\/\/[a-f0-9]{32}\.mp4$/.test(media))

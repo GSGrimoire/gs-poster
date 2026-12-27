@@ -12,6 +12,8 @@ const HAS_SCHEDULED_WORK = `SELECT (
   OR (? = 1 AND (${INSTAGRAM_WORK_EXISTS}))
   OR EXISTS (SELECT 1 FROM tiktok_jobs WHERE due_at <= ?
     AND (status = 'scheduled' OR (status = 'preparing' AND (lease_until IS NULL OR lease_until < ?))))
+  OR EXISTS (SELECT 1 FROM tiktok_jobs WHERE status = 'sending'
+    AND (lease_until IS NULL OR lease_until < ?))
 ) AS has_work`;
 
 export async function processScheduledWork(env: Env): Promise<void> {
@@ -45,7 +47,7 @@ async function hasDueWork(env: Env): Promise<boolean> {
   try {
     const pending = await env.DB.prepare(HAS_SCHEDULED_WORK)
       .bind(facebookClaimCutoff(now), blueskyClaimCutoff(iso), iso, Number(instagramConfigured(env)),
-        iso, iso, iso, iso, iso, iso).first<number>("has_work");
+        iso, iso, iso, iso, iso, iso, iso).first<number>("has_work");
     return pending !== 0;
   } catch {
     // A fresh or older database may lack a table or column. The existing

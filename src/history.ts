@@ -48,7 +48,8 @@ const tiktokOnly = (post: "posts" | "p") => `
   AND NOT EXISTS (SELECT 1 FROM instagram_targets i WHERE i.post_id=${post}.id AND i.status<>'disabled')
   AND NOT EXISTS (SELECT 1 FROM instagram_jobs j WHERE j.post_id=${post}.id AND j.status<>'cancelled')
   AND NOT EXISTS (SELECT 1 FROM threads_targets t WHERE t.post_id=${post}.id AND t.status<>'disabled')
-  AND NOT EXISTS (SELECT 1 FROM threads_jobs j WHERE j.post_id=${post}.id AND j.status<>'cancelled')`;
+  AND NOT EXISTS (SELECT 1 FROM threads_jobs j WHERE j.post_id=${post}.id AND j.status<>'cancelled')
+  AND NOT EXISTS (SELECT 1 FROM tiktok_jobs j WHERE j.post_id=${post}.id AND j.status<>'cancelled')`;
 const transferExists = (post: "posts" | "p", condition = "") =>
   `EXISTS (SELECT 1 FROM tiktok_inbox_transfers t WHERE t.post_id=${post}.id ${condition})`;
 const creatorConfirmed = "AND t.status='published_by_creator'";

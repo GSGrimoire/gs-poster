@@ -1,12 +1,12 @@
 /** Explicit, PIN-gated TikTok photo carousels and private Direct Post.
  * Uses TikTok PULL_FROM_URL from short-lived, unguessable public grants.
- * Does not schedule TikTok posts or bypass creator consent.
+ * Scheduling lives in tiktok-direct.ts; nothing here bypasses creator consent.
  */
 import type {Env} from "./env.ts";
 import {getPost,audit,tiktokMedia} from "./db.ts";
 import {tiktokAccessToken,getTikTokCreatorOptions} from "./tiktok.ts";
 import {createTikTokMediaGrant,ensureTikTokMediaSchema} from "./tiktok-media.ts";
-import {classifyTikTokInit,ensureTikTokInboxSchema,getTikTokInboxTransfer,markTikTokRejected,markTikTokUncertain,TikTokRejected,TikTokUncertain,claimTikTokTransfer,type TikTokInboxTransfer} from "./tiktok-inbox.ts";
+import {classifyTikTokInit,assertNoTikTokDirectJob,ensureTikTokInboxSchema,getTikTokInboxTransfer,markTikTokRejected,markTikTokUncertain,TikTokRejected,TikTokUncertain,claimTikTokTransfer,type TikTokInboxTransfer} from "./tiktok-inbox.ts";
 import {parseUploadRef} from "./upload.ts";
 
 export type TikTokPostMode="MEDIA_UPLOAD"|"DIRECT_POST";
@@ -87,6 +87,7 @@ export async function startTikTokContentTransfer(
     throw Error("TikTok target changed. Reload before posting.");
   if(!["draft","scheduled","published"].includes(p.status))
     throw Error("This post cannot be sent to TikTok in its current state.");
+  await assertNoTikTokDirectJob(env.DB,postId);
   const media=tiktokMedia(p);
   const refs=options.mediaType==="PHOTO"?media.images:media.video?[media.video]:[];
   if(!refs.length)throw Error(options.mediaType==="PHOTO"?
@@ -99,7 +100,7 @@ export async function startTikTokContentTransfer(
       throw Error("TikTok needs private uploaded images or video. Reattach the files first.");
   }
   // Validate creator permissions and current available privacy levels before
-  // claiming a direct post. Direct test still uses private SELF_ONLY only.
+  // claiming a direct post. Unaudited Direct Post uses private SELF_ONLY only.
   if(options.mode==="DIRECT_POST") {
     const creator=await getTikTokCreatorOptions(env);
     if(!creator.privacy_level_options.includes(options.privacy))

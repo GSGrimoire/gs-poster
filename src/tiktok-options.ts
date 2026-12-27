@@ -5,6 +5,7 @@ import {csrfToken} from "./session.ts";
 import {getPost,tiktokMedia} from "./db.ts";
 import {tiktokConnection,getTikTokCreatorOptions,type TikTokCreatorOptions} from "./tiktok.ts";
 import {canRetryTikTokTransfer,getTikTokInboxTransfer} from "./tiktok-inbox.ts";
+import {getTikTokJob} from "./tiktok-direct.ts";
 import {esc,helpTip,html,page} from "./html.ts";
 import {imagePreviewUrl,linkedThumbnail} from "./image-preview.ts";
 import {TIKTOK_MEDIA_PREFIX} from "./tiktok-media.ts";
@@ -24,6 +25,12 @@ export async function tiktokOptionsPage(env:Env,session:Session,postId:string):P
   const conn=await tiktokConnection(env.DB);
   if(!conn)return html(page("Connect TikTok",
     '<p><a href="/tiktok/settings">Connect TikTok first.</a></p>',{login:session.login}),{status:409});
+  const directJob=await getTikTokJob(env.DB,postId);
+  if(directJob&&directJob.status!=="cancelled")
+    return html(page("Direct Post already approved",
+      '<p>This post already has an approved TikTok Direct Post ('+esc(directJob.status)+
+      '), so it cannot also be sent to TikTok now. Cancel the Direct Post with your PIN in the TikTok card on the post page first.</p>'+
+      '<p><a href="/post/'+esc(postId)+'">Back to post</a></p>',{login:session.login}),{status:409});
   const existing=await getTikTokInboxTransfer(env.DB,postId);
   if(existing&&!canRetryTikTokTransfer(existing))
     return html(page("Existing transfer",

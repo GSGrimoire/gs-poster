@@ -24,7 +24,7 @@
 import type { Env } from "./env.ts";
 import { audit, ensureSchema, getPost, tiktokMedia, TIKTOK_JOBS_DDL, type Post } from "./db.ts";
 import { getTikTokCreatorOptions, tiktokConnection } from "./tiktok.ts";
-import { claimTikTokTransferForJob, ensureTikTokInboxSchema, getTikTokInboxTransfer } from "./tiktok-inbox.ts";
+import { canRetryTikTokTransfer, claimTikTokTransferForJob, ensureTikTokInboxSchema, getTikTokInboxTransfer } from "./tiktok-inbox.ts";
 import { executeClaimedTikTokTransfer, validateTikTokPostOptions, type TikTokPostOptions } from "./tiktok-posting.ts";
 import { esc } from "./html.ts";
 
@@ -152,6 +152,27 @@ export async function checkTikTokDirectChoices(
 }
 
 /**
+ * Validate Direct Post choices for this draft without queueing anything.
+ * Mixed approvals call this before any sibling is sent or queued, so a
+ * TikTok validation failure cannot leave a partial approval behind.
+ */
+export async function validateTikTokDirectApproval(
+  env: Env, post: Post, choices: TikTokDirectChoices,
+): Promise<{ openId: string; options: TikTokPostOptions; mediaType: "PHOTO" | "VIDEO"; refs: string[]; caption: string; title: string }> {
+  if (!post.tiktok_enabled || (post.tiktok_mode ?? "inbox") !== "direct")
+    throw new Error("This draft is not set to TikTok Direct Post. Save the mode in the TikTok card first.");
+  const media = tiktokMedia(post);
+  const mediaType = media.video ? "VIDEO" : "PHOTO";
+  const refs = media.video ? [media.video] : media.images;
+  if (!refs.length) throw new Error("Add photos or a video for TikTok first.");
+  const caption = post.tiktok_caption ?? post.message;
+  const title = (post.tiktok_title ?? "").trim();
+  const { openId, options } = await checkTikTokDirectChoices(env, mediaType, choices);
+  validateTikTokPostOptions({ ...options, caption, title });
+  return { openId, options, mediaType, refs, caption, title };
+}
+
+/**
  * Called only from the PIN-gated approval, fenced on the reviewed version.
  * Freezes the Direct Post. A cancelled job may be replaced; any other
  * existing job blocks a second approval.
@@ -163,16 +184,8 @@ export async function queueTikTokDirectOnApproval(
   const post = await getPost(env.DB, postId);
   if (!post || post.updated_at !== expectedVersion || post.status !== "draft")
     throw new Error("The draft changed. Reload before approving.");
-  if (!post.tiktok_enabled || (post.tiktok_mode ?? "inbox") !== "direct")
-    throw new Error("This draft is not set to TikTok Direct Post. Save the mode in the TikTok card first.");
-  const media = tiktokMedia(post);
-  const mediaType = media.video ? "VIDEO" : "PHOTO";
-  const refs = media.video ? [media.video] : media.images;
-  if (!refs.length) throw new Error("Add photos or a video for TikTok first.");
-  const caption = post.tiktok_caption ?? post.message;
-  const title = (post.tiktok_title ?? "").trim();
-  const { openId, options } = await checkTikTokDirectChoices(env, mediaType, choices);
-  validateTikTokPostOptions({ ...options, caption, title });
+  const { openId, options, mediaType, refs, caption, title } =
+    await validateTikTokDirectApproval(env, post, choices);
   await ensureTikTokJobs(env.DB);
   const now = new Date().toISOString();
   const res = await env.DB.prepare(`INSERT INTO tiktok_jobs
@@ -231,8 +244,9 @@ export async function cancelScheduledTikTok(db: D1Database, postId: string): Pro
 export async function retryTikTokJob(env: Env, postId: string, actor: string): Promise<boolean> {
   await ensureTikTokJobs(env.DB);
   const transfer = await getTikTokInboxTransfer(env.DB, postId);
-  const nothingSent = !transfer ||
-    ((transfer.status === "rejected" || transfer.status === "cleared") && !transfer.publish_id);
+  // Same retryable definition approval and the transfer claim use: a
+  // provider-confirmed FAILED transfer with a retryable code may be resent.
+  const nothingSent = !transfer || canRetryTikTokTransfer(transfer);
   if (!nothingSent) return false;
   const now = new Date().toISOString();
   const res = await env.DB.prepare(`UPDATE tiktok_jobs SET status = 'scheduled', due_at = ?,
@@ -249,7 +263,7 @@ export async function closeAmbiguousTikTokJob(env: Env, postId: string, actor: s
   await ensureTikTokJobs(env.DB);
   const now = new Date().toISOString();
   const res = await env.DB.prepare(`UPDATE tiktok_jobs SET status = 'cancelled', lease_until = NULL, updated_at = ?
-    WHERE post_id = ? AND (status = 'sending' OR (status = 'failed' AND ambiguous = 1))`)
+    WHERE post_id = ? AND status = 'failed' AND ambiguous = 1`)
     .bind(now, postId).run();
   if ((res.meta.changes ?? 0) !== 1) return false;
   await audit(env.DB, actor, "tiktok-direct-closed", postId, "owner checked TikTok, post absent");
@@ -257,13 +271,21 @@ export async function closeAmbiguousTikTokJob(env: Env, postId: string, actor: s
 }
 
 const CLAIM_MS = 3 * 60_000;
+const SEND_LEASE_MS = 10 * 60_000;
 
-/** Cron entry: send at most one due approved Direct Post job. */
+/** Cron entry: sweep interrupted sends, then send at most one due job. */
 export async function processTikTokBatch(env: Env, now = new Date()): Promise<void> {
   await ensureTikTokJobs(env.DB);
   const iso = now.toISOString();
+  // A sending job whose send lease expired was interrupted after the
+  // one-way barrier: it may exist on TikTok. Mark it unclear for the owner,
+  // never resend it. A live sending job is left alone.
+  await env.DB.prepare(`UPDATE tiktok_jobs SET status = 'failed', ambiguous = 1,
+      error = 'Sending was interrupted after the point of no return, so this post may or may not be on TikTok. Check TikTok, then close this attempt with your PIN. GS Poster will not send it again.',
+      lease_until = NULL, updated_at = ?
+    WHERE status = 'sending' AND (lease_until IS NULL OR lease_until < ?)`).bind(iso, iso).run();
   // A preparing job whose lease expired crashed before the barrier: nothing
-  // was sent, so it may be claimed again. Sending jobs are never reclaimed.
+  // was sent, so it may be claimed again.
   const candidate = await env.DB.prepare(`SELECT post_id FROM tiktok_jobs
     WHERE due_at <= ? AND (status = 'scheduled'
       OR (status = 'preparing' AND (lease_until IS NULL OR lease_until < ?)))
@@ -276,11 +298,15 @@ export async function processTikTokBatch(env: Env, now = new Date()): Promise<vo
     .bind(lease, iso, candidate.post_id, iso, iso).run();
   if ((claimed.meta.changes ?? 0) !== 1) return;
   const job = (await getTikTokJob(env.DB, candidate.post_id))!;
+  let currentLease = lease;
+  let barrierCrossed = false;
   const fail = async (message: string, ambiguous = false) => {
-    await env.DB.prepare(`UPDATE tiktok_jobs SET status = 'failed', error = ?, ambiguous = ?,
-        lease_until = NULL, updated_at = ? WHERE post_id = ? AND status IN ('preparing','sending')`)
-      .bind(message, ambiguous ? 1 : 0, new Date().toISOString(), job.post_id).run();
-    await audit(env.DB, "cron", "tiktok-direct-failed", job.post_id, message).catch(() => undefined);
+    const res = await env.DB.prepare(`UPDATE tiktok_jobs SET status = 'failed', error = ?, ambiguous = ?,
+        lease_until = NULL, updated_at = ? WHERE post_id = ? AND status IN ('preparing','sending')
+        AND lease_until = ?`)
+      .bind(message, ambiguous ? 1 : 0, new Date().toISOString(), job.post_id, currentLease).run();
+    if ((res.meta.changes ?? 0) === 1)
+      await audit(env.DB, "cron", "tiktok-direct-failed", job.post_id, message).catch(() => undefined);
   };
   try {
     const conn = await tiktokConnection(env.DB);
@@ -290,7 +316,7 @@ export async function processTikTokBatch(env: Env, now = new Date()): Promise<vo
     if (!conn.scopes.split(",").includes("video.publish"))
       return fail("The TikTok connection no longer grants Direct Post permission (video.publish), so nothing was sent. Reconnect and consent to it, then retry with your PIN.");
     const existing = await getTikTokInboxTransfer(env.DB, job.post_id);
-    if (existing && !((existing.status === "rejected" || existing.status === "cleared") && !existing.publish_id))
+    if (existing && !canRetryTikTokTransfer(existing))
       return fail("A TikTok transfer already exists for this post (" + existing.status.replaceAll("_", " ") +
         "), so nothing was sent again. Check the TikTok card before doing anything else.", true);
     // Fresh creator info before every direct post, as TikTok requires.
@@ -308,22 +334,30 @@ export async function processTikTokBatch(env: Env, now = new Date()): Promise<vo
       aiGenerated: job.ai_generated,
     };
     validateTikTokPostOptions(options);
-    // One-way barrier: after this, no automatic retry, whatever happens.
-    const barrier = await env.DB.prepare(`UPDATE tiktok_jobs SET status = 'sending', updated_at = ?
+    // One-way barrier with its own send lease: after this, no automatic
+    // retry, whatever happens. An expired send lease is swept to unclear.
+    const sendLease = new Date(Date.now() + SEND_LEASE_MS).toISOString();
+    const barrier = await env.DB.prepare(`UPDATE tiktok_jobs SET status = 'sending',
+        lease_until = ?, updated_at = ?
       WHERE post_id = ? AND status = 'preparing' AND lease_until = ?`)
-      .bind(new Date().toISOString(), job.post_id, lease).run();
+      .bind(sendLease, new Date().toISOString(), job.post_id, lease).run();
     if ((barrier.meta.changes ?? 0) !== 1) return;
+    barrierCrossed = true;
+    currentLease = sendLease;
     const when = await claimTikTokTransferForJob(env.DB, job.post_id,
       JSON.stringify(job.media), job.created_by, job.media_type);
     await executeClaimedTikTokTransfer(env, job.post_id, job.created_by, options, job.media, when);
-    await env.DB.prepare(`UPDATE tiktok_jobs SET status = 'done', error = NULL, lease_until = NULL, updated_at = ?
-      WHERE post_id = ? AND status = 'sending'`)
-      .bind(new Date().toISOString(), job.post_id).run();
-    await audit(env.DB, "cron", "tiktok-direct-sent", job.post_id,
-      job.media_type + " " + job.privacy + "; private until flipped in TikTok").catch(() => undefined);
+    const done = await env.DB.prepare(`UPDATE tiktok_jobs SET status = 'done', error = NULL, lease_until = NULL, updated_at = ?
+      WHERE post_id = ? AND status = 'sending' AND lease_until = ?`)
+      .bind(new Date().toISOString(), job.post_id, sendLease).run();
+    if ((done.meta.changes ?? 0) === 1)
+      await audit(env.DB, "cron", "tiktok-direct-sent", job.post_id,
+        job.media_type + " " + job.privacy + "; private until flipped in TikTok").catch(() => undefined);
   } catch (error) {
     const transfer = await getTikTokInboxTransfer(env.DB, job.post_id).catch(() => null);
-    const definite = transfer?.status === "rejected" && !transfer.publish_id;
+    // Before the barrier nothing was sent. After it, only a definite refusal
+    // or a provider-confirmed retryable failure is safe to retry.
+    const definite = !barrierCrossed || (!!transfer && canRetryTikTokTransfer(transfer));
     await fail((error instanceof Error ? error.message : String(error)) +
       (definite ? " Nothing reached TikTok; fix the cause and retry with your PIN."
         : " The outcome is unclear, so GS Poster will not send it again. Check TikTok, then close or clear the attempt with your PIN."),
@@ -340,6 +374,7 @@ export function tiktokJobCard(job: TikTokJob | null, postId: string, csrf: strin
     `<div class="card"><h2>TikTok Direct Post</h2>`,
     `<p>Status: <strong>${esc(job.status)}</strong>. Approved for ${esc(when(job.due_at))}, ` +
       `${job.media_type === "VIDEO" ? "video" : job.media.length + "-photo carousel"}, privacy ${esc(job.privacy)}.</p>`,
+    `<p class="hint">Approved caption, media and choices are frozen: editing the draft now does not change what this job will post. Cancel with your PIN and approve again to change them.</p>`,
     `<p class="hint">This app is not audited, so Direct Post lands as a private Only me post and the TikTok account must be set to private when it posts. After it lands, change the post to Everyone in TikTok. Refresh the transfer status below to see TikTok processing.</p>`,
   ];
   if (job.error) parts.push(`<p class="notice err">${esc(job.error)}</p>`);
@@ -349,7 +384,9 @@ export function tiktokJobCard(job: TikTokJob | null, postId: string, csrf: strin
   if (job.status === "failed" && !job.ambiguous)
     parts.push(`<form method="post" action="/post/${esc(postId)}/tiktok-direct-retry">${hidden}${pin("tt-retry-pin")}` +
       `<button type="submit">Retry TikTok Direct Post now</button></form>`);
-  if (job.status === "sending" || (job.status === "failed" && job.ambiguous))
+  if (job.status === "sending" || job.status === "preparing")
+    parts.push(`<p class="hint">Posting now. If this does not finish, GS Poster will mark the result unclear rather than send it again.</p>`);
+  if (job.status === "failed" && job.ambiguous)
     parts.push(`<form method="post" action="/post/${esc(postId)}/tiktok-direct-close">${hidden}` +
       `<label><input type="checkbox" name="confirmed_not_on_tiktok" value="1" required> I checked TikTok and this post is not there.</label>` +
       `${pin("tt-close-pin")}<button type="submit">Close this attempt (sends nothing)</button></form>`);
