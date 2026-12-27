@@ -45,6 +45,8 @@ export interface Post {
   tiktok_caption: string | null;
   /** Public TikTok carousel title, distinct from the internal post name. */
   tiktok_title: string | null;
+  /** Draft preference: ask TikTok to add recommended music to a photo carousel on Direct Post. */
+  tiktok_auto_music?: boolean;
   link: string | null;
   images: string[];
   /** Null means a legacy shared gallery; [] means explicitly independent TikTok media. */
@@ -86,7 +88,8 @@ export interface ThreadsDraft {
   media: ThreadsMedia;
 }
 
-export interface Row extends Omit<Post, "images" | "tiktok_images" | "facebook_enabled" | "tiktok_enabled" | "bluesky" | "instagram" | "threads" | "group_suggestions"> {
+export interface Row extends Omit<Post, "images" | "tiktok_images" | "facebook_enabled" | "tiktok_enabled" | "tiktok_auto_music" | "bluesky" | "instagram" | "threads" | "group_suggestions"> {
+  tiktok_auto_music?: number | null;
   th_caption?: string | null;
   th_media?: string | null;
   th_status?: string | null;
@@ -172,6 +175,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
       message TEXT NOT NULL,
       tiktok_caption TEXT,
       tiktok_title TEXT,
+      tiktok_auto_music INTEGER NOT NULL DEFAULT 0,
       link TEXT,
       images TEXT NOT NULL DEFAULT '[]',
       tiktok_images TEXT,
@@ -251,7 +255,7 @@ export async function ensureSchema(db: D1Database): Promise<void> {
     catch(error) { if (!/duplicate column name/i.test(String(error))) throw error; }
   }
   const platformColumns=await db.prepare("PRAGMA table_info(posts)").all<{name:string}>();
-  for(const [name,definition] of [["facebook_enabled","INTEGER NOT NULL DEFAULT 1"],["tiktok_enabled","INTEGER NOT NULL DEFAULT 0"],["tiktok_caption","TEXT"],["tiktok_title","TEXT"],["tiktok_images","TEXT"],["tiktok_video","TEXT"],["x_opened_at","TEXT"],["group_suggestions","TEXT"]]) {
+  for(const [name,definition] of [["facebook_enabled","INTEGER NOT NULL DEFAULT 1"],["tiktok_enabled","INTEGER NOT NULL DEFAULT 0"],["tiktok_caption","TEXT"],["tiktok_title","TEXT"],["tiktok_auto_music","INTEGER NOT NULL DEFAULT 0"],["tiktok_images","TEXT"],["tiktok_video","TEXT"],["x_opened_at","TEXT"],["group_suggestions","TEXT"]]) {
     if(!platformColumns.results.some(column=>column.name===name)) {
       try {await db.prepare("ALTER TABLE posts ADD COLUMN "+name+" "+definition).run();}
       catch(error){if(!/duplicate column name/i.test(String(error)))throw error;}
@@ -297,6 +301,7 @@ export function fromRow(r: Row): Post {
     tiktok_video: r.tiktok_video ?? null,
     facebook_enabled: r.bs_caption === null || r.bs_status === "disabled" ? r.facebook_enabled !== 0 : r.bs_facebook_enabled !== 0,
     tiktok_enabled: r.tiktok_enabled !== 0,
+    tiktok_auto_music: r.tiktok_auto_music === 1,
     bluesky: r.bs_status === "disabled" ? null : bluesky,
     bluesky_paused: r.bs_status === "disabled" ? bluesky : null,
     instagram: r.ig_status === "disabled" ? null : instagram,
@@ -317,6 +322,7 @@ export interface NewPost {
   message: string;
   tiktok_caption?: string | null;
   tiktok_title?: string | null;
+  tiktok_auto_music?: boolean;
   link?: string | null;
   images: string[];
   tiktok_images?: string[] | null;
@@ -327,7 +333,7 @@ export interface NewPost {
   release?: string | null;
   created_by: string;
   bluesky?: BlueskyDraft | null;
-  instagram?: Pick<InstagramDraft, "caption" | "frame"> | null;
+  instagram?: InstagramDraft | null;
   facebook_enabled?: boolean;
   tiktok_enabled?: boolean;
   group_suggestions?: GroupSuggestions | null;
@@ -338,9 +344,9 @@ export async function createPost(db: D1Database, p: NewPost): Promise<Post> {
   const now = new Date().toISOString();
   const id = newId();
   const inserts = [
-    db.prepare(`INSERT INTO posts (id, created_at, updated_at, status, label, release, message, tiktok_caption, tiktok_title, link, images, tiktok_images, tiktok_video, video, facebook_enabled, tiktok_enabled, scheduled_at, created_by, group_suggestions)
-       VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
-      .bind(id, now, now, p.label ?? null, p.release ?? null, p.message, p.tiktok_caption ?? null, p.tiktok_title ?? null, p.link ?? null, JSON.stringify(p.images),p.tiktok_images===undefined || p.tiktok_images===null ? null : JSON.stringify(p.tiktok_images),p.tiktok_video??null, p.video ?? null, p.facebook_enabled===false?0:1, p.tiktok_enabled?1:0, p.scheduled_at, p.created_by, writeGroupSuggestions(p.group_suggestions ?? null)),
+    db.prepare(`INSERT INTO posts (id, created_at, updated_at, status, label, release, message, tiktok_caption, tiktok_title, tiktok_auto_music, link, images, tiktok_images, tiktok_video, video, facebook_enabled, tiktok_enabled, scheduled_at, created_by, group_suggestions)
+       VALUES (?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+      .bind(id, now, now, p.label ?? null, p.release ?? null, p.message, p.tiktok_caption ?? null, p.tiktok_title ?? null, p.tiktok_auto_music ? 1 : 0, p.link ?? null, JSON.stringify(p.images),p.tiktok_images===undefined || p.tiktok_images===null ? null : JSON.stringify(p.tiktok_images),p.tiktok_video??null, p.video ?? null, p.facebook_enabled===false?0:1, p.tiktok_enabled?1:0, p.scheduled_at, p.created_by, writeGroupSuggestions(p.group_suggestions ?? null)),
   ];
   if (p.bluesky) inserts.push(db.prepare(`INSERT INTO bluesky_targets
       (post_id, caption, images, video, patreon, facebook_enabled) VALUES (?, ?, ?, ?, ?, ?)`)
@@ -348,8 +354,8 @@ export async function createPost(db: D1Database, p: NewPost): Promise<Post> {
       p.bluesky.video ? JSON.stringify(p.bluesky.video) : null,
       p.bluesky.patreon ? JSON.stringify(p.bluesky.patreon) : null, p.facebook_enabled === false ? 0 : 1));
   if (p.instagram) inserts.push(db.prepare(`INSERT INTO instagram_targets
-      (post_id, caption, frame) VALUES (?, ?, ?)`)
-    .bind(id, p.instagram.caption, p.instagram.frame));
+      (post_id, caption, frame, items, video) VALUES (?, ?, ?, ?, ?)`)
+    .bind(id, p.instagram.caption, p.instagram.frame, JSON.stringify(p.instagram.items), p.instagram.video ?? null));
   await db.batch(inserts);
   return (await getPost(db, id))!;
 }
@@ -675,6 +681,8 @@ export interface EditorDraft {
   message: string;
   tiktok_caption: string | null;
   tiktok_title: string | null;
+  /** Undefined keeps the stored preference (older editor callers). */
+  tiktok_auto_music?: boolean;
   bluesky_enabled: boolean;
   instagram_enabled: boolean;
   /** Undefined leaves Threads alone (older callers). */
@@ -723,12 +731,12 @@ export async function saveEditorDraft(
   const fenceArgs = [id, expectedVersion, next.scheduled_at, next.instagram_enabled ? 1 : 0,
     next.scheduled_at, next.threads_enabled === false ? 0 : 1];
   const fenced = `EXISTS (SELECT 1 FROM posts WHERE ${editable})`;
-  const parent = db.prepare(`UPDATE posts SET status = 'draft', message = ?, tiktok_caption = ?, tiktok_title = ?, images = ?, tiktok_images = ?,
+  const parent = db.prepare(`UPDATE posts SET status = 'draft', message = ?, tiktok_caption = ?, tiktok_title = ?, tiktok_auto_music = CASE WHEN ? = 1 THEN ? ELSE tiktok_auto_music END, images = ?, tiktok_images = ?,
         video = ?, tiktok_video = ?, facebook_enabled = ?, tiktok_enabled = ?, scheduled_at = ?, label = ?, release = ?,
         link = CASE WHEN ? = 1 THEN ? ELSE link END,
         group_suggestions = CASE WHEN ? = 1 THEN ? ELSE group_suggestions END, updated_at = ?
       WHERE ${editable}`)
-      .bind(next.message, next.tiktok_caption, next.tiktok_title ?? null, JSON.stringify(next.images),
+      .bind(next.message, next.tiktok_caption, next.tiktok_title ?? null, next.tiktok_auto_music === undefined ? 0 : 1, next.tiktok_auto_music ? 1 : 0, JSON.stringify(next.images),
         next.tiktok_images === null ? null : JSON.stringify(next.tiktok_images),
         next.video, next.tiktok_video, next.facebook_enabled ? 1 : 0, next.tiktok_enabled ? 1 : 0,
         next.scheduled_at, next.label, next.release,

@@ -82,3 +82,40 @@ test("Instagram alone counts as a platform; stale versions save nothing",async()
   assert.equal(stale.isError,true);
   assert.equal((await getPost(db,p.id))!.instagram!.items.length,1);
 });
+
+test("update_draft sets an Instagram Reel video and refuses photos plus video",async()=>{
+  const vid="https://raw.githubusercontent.com/GoofySpook/GSImageLibrary/main/reel.mp4";
+  const p=await createPost(db,{message:MSG,label:"Reel",release:"Maps",images:[],video:vid,created_by:"test",
+    scheduled_at:null,facebook_enabled:true,tiktok_enabled:false,bluesky:null} as any);
+  const want={caption:"Winter cave reel. #dnd",frame:"4:5" as const,items:[],video:vid};
+  const r=await handleUpdateDraft(env(),"https://x","Alice",{id:p.id,expected_updated_at:p.updated_at,
+    facebook_enabled:false,instagram:want} as any);
+  assert.equal(r.isError,undefined,JSON.stringify(body(r)));
+  assert.deepEqual((await getPost(db,p.id))!.instagram,want);
+  const bad=await handleUpdateDraft(env(),"https://x","Alice",{id:p.id,expected_updated_at:body(r).updated_at,
+    instagram:{...want,items:[item(IMG(1))]}} as any);
+  assert.equal(bad.isError,true);
+  assert.match(JSON.stringify(body(bad)),/either Instagram photos or a Reel video/);
+  assert.deepEqual((await getPost(db,p.id))!.instagram,want,"refusal saved nothing");
+});
+
+test("createPost stores an Instagram Reel and the TikTok auto-music preference",async()=>{
+  const vid="https://raw.githubusercontent.com/GoofySpook/GSImageLibrary/main/reel2.mp4";
+  const p=await createPost(db,{message:MSG,label:"Reel only",release:"Maps",images:[IMG(1)],video:null,created_by:"test",
+    scheduled_at:null,facebook_enabled:false,tiktok_enabled:true,tiktok_auto_music:true,bluesky:null,
+    instagram:{caption:"Reel only. #dnd",frame:"4:5",items:[],video:vid}} as any);
+  const saved=(await getPost(db,p.id))!;
+  assert.equal(saved.instagram!.video,vid);
+  assert.equal(saved.tiktok_auto_music,true);
+  const r=await handleUpdateDraft(env(),"https://x","Alice",{id:p.id,expected_updated_at:p.updated_at,tiktok_auto_music:false} as any);
+  assert.equal(r.isError,undefined,JSON.stringify(body(r)));
+  assert.equal((await getPost(db,p.id))!.tiktok_auto_music,false);
+});
+
+test("carousel with explicit video null saves without a false mismatch",async()=>{
+  const p=await draft();
+  const r=await handleUpdateDraft(env(),"https://x","Alice",{id:p.id,expected_updated_at:p.updated_at,
+    instagram:{...ig([item(IMG(1))]),video:null}} as any);
+  assert.equal(r.isError,undefined,JSON.stringify(body(r)));
+  assert.equal((await getPost(db,p.id))!.instagram!.items.length,1);
+});

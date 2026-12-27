@@ -90,7 +90,7 @@ export async function tiktokOptionsPage(env:Env,session:Session,postId:string):P
       ${type==="VIDEO"?`
         <label><input type="checkbox" name="disable_duet" value="1" ${creator.duet_disabled?"checked":""}> Disable Duets</label>
         <label><input type="checkbox" name="disable_stitch" value="1" ${creator.stitch_disabled?"checked":""}> Disable Stitches</label>`:
-        '<label><input type="checkbox" name="auto_music" value="1"> Add TikTok recommended music</label>'}
+        `<label><input type="checkbox" name="auto_music" value="1"${p.tiktok_auto_music?" checked":""}> Add TikTok recommended music</label><p class="hint">TikTok picks the track on Direct Post. You can change it later in TikTok.</p>`}
       <label><input type="checkbox" name="brand_organic" value="1"> Promoting my own business</label>
       <label><input type="checkbox" name="brand_content" value="1"> Paid third-party partnership</label>
       <label><input type="checkbox" name="confirm_direct" value="1" required> I consent to creating a private TikTok post immediately.</label>
@@ -100,7 +100,7 @@ export async function tiktokOptionsPage(env:Env,session:Session,postId:string):P
   const body=`<div class="hero">
     <div class="hero-kicker">GS Grimoire | Final review</div>
     <h2>${TIKTOK_DIRECT_POST_VISIBLE?"Choose how to share on TikTok.":"Send to your TikTok inbox."}</h2>
-    <p>${type==="PHOTO"?media.images.length+" images in carousel order":"One MP4 video"} | ${esc(p.label||"Untitled post")}. ${TIKTOK_DIRECT_POST_VISIBLE?"Both methods require":"Sending requires"} your approval PIN. Your calendar date does not trigger TikTok posting. Add music, edit and publish inside the TikTok app.</p>
+    <p>${type==="PHOTO"?media.images.length+" images in carousel order":"One MP4 video"} | ${esc(p.label||"Untitled post")}. ${TIKTOK_DIRECT_POST_VISIBLE?"Both methods require":"Sending requires"} your approval PIN. Your calendar date does not trigger TikTok posting. For inbox transfer, add music inside the TikTok app. Direct Post can add TikTok recommended music to a photo carousel.</p>
     </div>
     <p><a href="/post/${esc(p.id)}">← Back to post</a></p>
     <style>

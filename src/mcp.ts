@@ -69,6 +69,7 @@ function view(env: Env, origin: string, p: Post) {
     message: p.message,
     tiktok_caption: p.tiktok_caption,
     tiktok_title: p.tiktok_title,
+    tiktok_auto_music: p.tiktok_auto_music === true,
     images: p.images,
     tiktok_images:p.tiktok_images,
     tiktok_video:p.tiktok_video,
@@ -163,11 +164,26 @@ const blueskySchema = z.object({
   }).nullable().default(null),
 });
 
+const instagramSchema = z.object({
+  caption: z.string().max(INSTAGRAM_CAPTION_MAX).describe("Instagram caption, up to 2,200 characters and 30 hashtags. Links are not clickable on Instagram."),
+  frame: z.enum(INSTAGRAM_FRAMES).default("4:5").describe("One frame for the whole carousel: 4:5 portrait (1080x1350), 1:1 square or 1.91:1 landscape. Ignored for a Reel."),
+  items: z.array(z.object({
+    url: z.string().min(1).describe("A photo already on this post (its Facebook, TikTok or Bluesky photos, or this update's new ones)."),
+    mode: z.enum(["crop", "pad"]).describe("crop fills the frame and cuts the edges; pad keeps the whole picture on a background colour. Pad suits maps, lettering and borders."),
+    cx: z.number().min(0).max(1).default(0.5).describe("Crop focus across, 0 left to 1 right."),
+    cy: z.number().min(0).max(1).default(0.5).describe("Crop focus down, 0 top to 1 bottom."),
+    zoom: z.number().min(1).max(INSTAGRAM_MAX_ZOOM).default(1).describe("Crop zoom, 1 to 4."),
+    bg: z.enum(Object.keys(INSTAGRAM_BACKGROUNDS) as [InstagramBackground, ...InstagramBackground[]]).default("dark").describe("Pad background: dark (brand), black, white or parchment (brand)."),
+  })).max(INSTAGRAM_MAX_ITEMS).default([]).describe("Carousel photos. Leave empty when video is set."),
+  video: z.string().min(1).nullable().optional().describe("Instagram Reel MP4: a private upload:// reference or an MP4 already on this post. Cannot combine with carousel items. Music already baked into the file is kept; Instagram carousel music cannot be attached through the API."),
+});
+
 const updateDraftSchema = z.object({
         id: z.string(),
         message: z.string().max(63206).optional(),
         tiktok_caption:z.string().max(4000).nullable().optional().describe("Separate TikTok caption. Null removes override; otherwise can contain hashtags. TikTok video limit 2,200, photo limit 4,000 characters."),
         tiktok_title:z.string().max(90).nullable().optional().describe("PUBLIC TikTok photo carousel title, up to 90 characters. Never use the internal GS Poster label as the public title. Missing title blocks photo transfer until the editor sets one."),
+        tiktok_auto_music:z.boolean().optional().describe("Photo carousel preference: on Direct Post, TikTok adds recommended music, which Gus can change later in TikTok. It has no effect on inbox transfer, where music is added in the TikTok app."),
         facebook_enabled: z.boolean().optional(),
         bluesky: blueskySchema.nullable().optional().describe("Bluesky target. Null disables publication while retaining previous caption, media and settings for reactivation."),
         images: imageList.optional(),
@@ -179,18 +195,7 @@ const updateDraftSchema = z.object({
         label: z.string().max(120).optional(),
         release: z.string().max(120).optional(),
         group_suggestions: groupSuggestionsSchema.nullable().optional().describe(GROUP_SUGGESTIONS_DESCRIPTION+" Omit to keep the saved suggestions; null removes them."),
-        instagram: z.object({
-          caption: z.string().max(INSTAGRAM_CAPTION_MAX).describe("Instagram caption, up to 2,200 characters and 30 hashtags. Links are not clickable on Instagram."),
-          frame: z.enum(INSTAGRAM_FRAMES).describe("One frame for the whole carousel: 4:5 portrait (1080x1350), 1:1 square or 1.91:1 landscape."),
-          items: z.array(z.object({
-            url: z.string().min(1).describe("A photo already on this post (its Facebook, TikTok or Bluesky photos, or this update's new ones)."),
-            mode: z.enum(["crop", "pad"]).describe("crop fills the frame and cuts the edges; pad keeps the whole picture on a background colour. Pad suits maps, lettering and borders."),
-            cx: z.number().min(0).max(1).default(0.5).describe("Crop focus across, 0 left to 1 right."),
-            cy: z.number().min(0).max(1).default(0.5).describe("Crop focus down, 0 top to 1 bottom."),
-            zoom: z.number().min(1).max(INSTAGRAM_MAX_ZOOM).default(1).describe("Crop zoom, 1 to 4."),
-            bg: z.enum(Object.keys(INSTAGRAM_BACKGROUNDS) as [InstagramBackground, ...InstagramBackground[]]).default("dark").describe("Pad background: dark (brand), black, white or parchment (brand)."),
-          })).max(INSTAGRAM_MAX_ITEMS),
-        }).nullable().optional().describe("Instagram feed carousel, PREPARED ONLY: this tool never sends anything to Instagram; only Gus's PIN approval on the review site can. Omit to leave selection as is; null disables Instagram while retaining its saved editing content."),
+        instagram: instagramSchema.nullable().optional().describe("Instagram carousel or Reel, PREPARED ONLY: this tool never sends anything to Instagram; only Gus's PIN approval on the review site can queue it for the scheduled time. Set video with empty items for a Reel. Omit to leave selection as is; null disables Instagram while retaining its saved editing content."),
         threads: z.object({
           caption: z.string().max(THREADS_TEXT_MAX).describe("Threads text, up to 500 characters. One link shows as a preview."),
           media: z.enum(THREADS_MEDIA).default("none").describe("none for a text post; instagram to reuse the Instagram card's framed photos; facebook to reuse the Facebook photos."),
@@ -204,7 +209,7 @@ const updateDraftSchema = z.object({
 export async function handleUpdateDraft(
   env:Env,origin:string,login:string,input:z.infer<typeof updateDraftSchema>,
 ){
-  const {id, message, tiktok_caption, tiktok_title, images,tiktok_images,tiktok_video,video, link, publish_at, label, release, facebook_enabled, bluesky, instagram, threads, group_suggestions, expected_updated_at}=input;
+  const {id, message, tiktok_caption, tiktok_title, tiktok_auto_music, images,tiktok_images,tiktok_video,video, link, publish_at, label, release, facebook_enabled, bluesky, instagram, threads, group_suggestions, expected_updated_at}=input;
       if(!isCurrentEditor(env,login))return fail("Editor access is no longer authorized.");
       const cur = await getPost(env.DB, id);
       if (!cur) return fail(`No post with id ${id}.`);
@@ -253,6 +258,7 @@ export async function handleUpdateDraft(
         ...(nextTTVideo?[nextTTVideo]:[]),
         ...(bsNext?.images.map(i=>i.url)??[]),
         ...(bsNext?.video?[bsNext.video.url]:[]),
+        ...(instagram?.video?[instagram.video]:[]),
       ]);
       if(privateErrors.length)return fail("Draft media access denied.",{problems:privateErrors});
       // All media preflight errors must be added to the final error collection
@@ -265,9 +271,10 @@ export async function handleUpdateDraft(
       if (nextTTVideo&&(nextTTImages??nextImages).length)errors.push("TikTok photos and video cannot be combined.");
       if (nextTTVideo&&checkVideoUrl(nextTTVideo))errors.push(checkVideoUrl(nextTTVideo)!);
       if (tiktok_images?.length)errors.push(...(await checkImages(env,tiktok_images)));
-      if (nextVideo && !fbNext && !cur.tiktok_enabled) errors.push("A video requires Facebook or TikTok.");
+      if (nextVideo && !fbNext && !cur.tiktok_enabled && instagram?.video !== nextVideo) errors.push("A video requires Facebook, TikTok or Instagram.");
       const nextTikTokCaption=tiktok_caption===undefined?cur.tiktok_caption:tiktok_caption;
       if(tiktok_caption!==undefined && !cur.tiktok_enabled) errors.push("TikTok caption requires the TikTok target.");
+      if(tiktok_auto_music && !cur.tiktok_enabled) errors.push("TikTok auto music requires the TikTok target.");
       if(cur.tiktok_enabled && (nextTikTokCaption ?? nextMessage).length>captionLimit("tiktok",{photos:1,video:!!(nextTTImages===null?nextVideo:nextTTVideo)})) errors.push("TikTok description exceeds its format limit.");
       if (nextVideo && nextImages.length) errors.push("Facebook videos cannot be combined with photos.");
       if (nextVideo && checkVideoUrl(nextVideo)) errors.push(checkVideoUrl(nextVideo)!);
@@ -275,8 +282,11 @@ export async function handleUpdateDraft(
       if (instagram) {
         const own = new Set([...nextImages, ...(nextTTImages ?? []), ...(bsNext?.images.map((i) => i.url) ?? []),
           ...(cur.instagram?.items.map((i) => i.url) ?? [])]);
-        errors.push(...instagramSaveErrors(instagram, own).map((e) => "Instagram: " + e));
-        errors.push(...checkMessage(instagram.caption, { hasImages: instagram.items.length > 0 }).errors.map((e) => "Instagram caption: " + e));
+        const ownVideos = new Set([nextVideo, nextTTVideo, bsNext?.video?.url, cur.instagram?.video, instagram.video?.startsWith("upload://") ? instagram.video : null].filter((x): x is string => !!x));
+        errors.push(...instagramSaveErrors(instagram, own, ownVideos).map((e) => "Instagram: " + e));
+        if (instagram.video && checkVideoUrl(instagram.video)) errors.push("Instagram: " + checkVideoUrl(instagram.video));
+        if (!instagram.video && !instagram.items.length) errors.push("Instagram: add carousel photos or a Reel video.");
+        errors.push(...checkMessage(instagram.caption, { hasImages: instagram.items.length > 0 || !!instagram.video }).errors.map((e) => "Instagram caption: " + e));
       }
       // An approved Instagram job freezes the post's time and Instagram switch (see db.ts).
       const frozen = instagramFreezeProblem(await getInstagramJob(env.DB, id), cur,
@@ -295,7 +305,7 @@ export async function handleUpdateDraft(
       let version: string | null;
       try {
         version = await saveEditorDraft(env.DB, id, baseVersion, {
-          message: nextMessage, tiktok_caption: nextTikTokCaption, tiktok_title: tiktok_title === undefined ? cur.tiktok_title ?? null : tiktok_title,
+          message: nextMessage, tiktok_caption: nextTikTokCaption, tiktok_title: tiktok_title === undefined ? cur.tiktok_title ?? null : tiktok_title, tiktok_auto_music: tiktok_auto_music === undefined ? cur.tiktok_auto_music : tiktok_auto_music,
           bluesky_enabled: blueskyOn, instagram_enabled: instagramOn, threads_enabled: threadsOn,
           images: nextImages, tiktok_images: nextTTImages,
           video: nextVideo, tiktok_video: nextTTVideo,
@@ -328,7 +338,8 @@ export async function handleUpdateDraft(
       if (!!saved.bluesky !== blueskyOn) mismatch.push("bluesky");
       if (saved.message !== nextMessage) mismatch.push("message");
        if (tiktok_title !== undefined && saved.tiktok_title !== tiktok_title) mismatch.push("tiktok_title");
-      if (instagram !== undefined && JSON.stringify(saved.instagram) !== JSON.stringify(instagram)) mismatch.push("instagram");
+       if (tiktok_auto_music !== undefined && !!saved.tiktok_auto_music !== tiktok_auto_music) mismatch.push("tiktok_auto_music");
+      if (instagram !== undefined && JSON.stringify(saved.instagram) !== JSON.stringify(instagram ? { ...instagram, ...(instagram.video ? { video: instagram.video } : { video: undefined }) } : instagram)) mismatch.push("instagram");
       if (threads !== undefined && JSON.stringify(saved.threads ?? null) !== JSON.stringify(threads)) mismatch.push("threads");
       if (group_suggestions !== undefined && JSON.stringify(saved.group_suggestions) !== JSON.stringify(normalizeGroupSuggestions(group_suggestions))) mismatch.push("group_suggestions");
       if (mismatch.length) return fail("Saved draft does not match the request. Fetch it with get_post and check before review.", { fields: mismatch, post: view(env, origin, saved) });
@@ -459,12 +470,14 @@ const toolDefinitions = {
   draft_post: {
     title: "Draft a GS Poster post",
     description:
-      "Save a Facebook, Bluesky, TikTok or combined GS Grimoire DRAFT for approval. To prepare an Instagram carousel (crop or pad per photo), call update_draft with instagram after this. Nothing is published until Gus approves the target(s) on the review page with his PIN. Captions must follow the house rules (no em dashes, no prices, no Suno/Midjourney, current tier names); drafts that break them are refused with the reasons. Give publish_at in Copenhagen time like 2026-10-16T19:00, or full ISO 8601; omit it to post when Gus approves.",
+      "Save a Facebook, Bluesky, TikTok, Instagram or combined GS Grimoire DRAFT for approval. Instagram takes a photo carousel in items or a Reel in instagram.video. Nothing is published until Gus approves the target(s) on the review page with his PIN. Captions must follow the house rules (no em dashes, no prices, no Suno/Midjourney, current tier names); drafts that break them are refused with the reasons. Give publish_at in Copenhagen time like 2026-10-16T19:00, or full ISO 8601; omit it to post when Gus approves.",
     inputSchema: z.object({
       message: z.string().max(63206).describe("Facebook caption or shared descriptive caption. Text and hashtags are supported."),
       tiktok_caption:z.string().max(4000).optional().describe("Independent TikTok caption and hashtags. For videos use at most 2,200 characters, for photo carousels at most 4,000. Falls back to message if omitted."),
       tiktok_title:z.string().max(90).optional().describe("Public TikTok photo-carousel title, separate from the internal GS Poster draft label. Required before TikTok photo transfer."),
-      facebook_enabled: z.boolean().default(true).describe("Select Facebook target. False is allowed when Bluesky or TikTok is selected."),
+      facebook_enabled: z.boolean().default(true).describe("Select Facebook target. False is allowed when Bluesky, TikTok or Instagram is selected."),
+      instagram: instagramSchema.optional().describe("Optional Instagram carousel or Reel target, prepared only until Gus approves it with his PIN."),
+      tiktok_auto_music:z.boolean().default(false).describe("Photo carousel preference: on Direct Post, TikTok adds recommended music, which Gus can change later in TikTok. No effect on inbox transfer."),
       tiktok_enabled: z.boolean().default(false).describe("Select TikTok as an independent draft target. Upload or direct publication on TikTok is a separate explicit PIN-approved web action. GS Poster does not automatically schedule TikTok releases."),
       bluesky: blueskySchema.optional().describe("Optional Bluesky target with its own caption, image alt descriptions and free Patreon link card."),
       images: imageList.optional(),
@@ -647,7 +660,7 @@ export function buildServer(env: Env, origin: string): McpServer {
   server.registerTool(
     "draft_post",
     toolDefinitions.draft_post,
-    async ({ message, tiktok_caption, tiktok_title, images = [], tiktok_images,tiktok_video,video, link, publish_at, label, release, facebook_enabled, tiktok_enabled, bluesky, group_suggestions }) => {
+    async ({ message, tiktok_caption, tiktok_title, tiktok_auto_music, instagram, images = [], tiktok_images,tiktok_video,video, link, publish_at, label, release, facebook_enabled, tiktok_enabled, bluesky, group_suggestions }) => {
       const login=currentOwner(env);
       if(!login)return fail("Editor access is no longer authorized.");
       const privateErrors=await checkOwnedDraftMedia(env,login,[
@@ -655,6 +668,7 @@ export function buildServer(env: Env, origin: string): McpServer {
         ...(tiktok_video?[tiktok_video]:[]),
         ...(bluesky?.images.map(i=>i.url)??[]),
         ...(bluesky?.video?[bluesky.video.url]:[]),
+        ...(instagram?.video?[instagram.video]:[]),
       ]);
       if(privateErrors.length)return fail("Draft media access denied.",{problems:privateErrors});
       const checks = facebook_enabled?
@@ -667,7 +681,15 @@ export function buildServer(env: Env, origin: string): McpServer {
       const bsHouse = bluesky ? checkMessage(bluesky.caption, { hasImages: bluesky.images.length > 0 }) : null;
       const bsErrors = bluesky ? [...checkBluesky(bluesky), ...bsHouse!.errors, ...(await checkImages(env, bluesky.images.map((i) => i.url)))] : [];
       const errors = [...checks.errors, ...(time.error ? [time.error] : []), ...imgErrors, ...bsErrors];
-      if (!facebook_enabled && !bluesky && !tiktok_enabled) errors.push("Select at least one of Facebook, Bluesky or TikTok.");
+      if (!facebook_enabled && !bluesky && !tiktok_enabled && !instagram) errors.push("Select at least one of Facebook, Bluesky, TikTok or Instagram.");
+      if (instagram) {
+        const own = new Set([...images, ...(tiktok_images ?? []), ...(bluesky?.images.map((i) => i.url) ?? [])]);
+        const ownVideos = new Set([video, tiktok_video, bluesky?.video?.url, instagram.video?.startsWith("upload://") ? instagram.video : null].filter((x): x is string => !!x));
+        errors.push(...instagramSaveErrors(instagram, own, ownVideos).map((e) => "Instagram: " + e));
+        if (instagram.video && checkVideoUrl(instagram.video)) errors.push("Instagram: " + checkVideoUrl(instagram.video));
+        if (!instagram.video && !instagram.items.length) errors.push("Instagram: add carousel photos or a Reel video.");
+        errors.push(...checkMessage(instagram.caption, { hasImages: instagram.items.length > 0 || !!instagram.video }).errors.map((e) => "Instagram caption: " + e));
+      }
        const effectiveTTImages=tiktok_images??(tiktok_video?[]:images);
        if (tiktok_enabled && effectiveTTImages.length > TIKTOK_PHOTO_MAX) errors.push(`TikTok carousels support at most ${TIKTOK_PHOTO_MAX} images.`);
       if (tiktok_images && !tiktok_enabled) errors.push("TikTok gallery requires TikTok target.");
@@ -675,8 +697,9 @@ export function buildServer(env: Env, origin: string): McpServer {
       if (tiktok_video && effectiveTTImages.length) errors.push("TikTok cannot combine video with a gallery.");
       if (tiktok_video && checkVideoUrl(tiktok_video))errors.push(checkVideoUrl(tiktok_video)!);
        if (tiktok_images) errors.push(...(await checkImages(env,tiktok_images)));
-      if (video && !facebook_enabled && !tiktok_enabled) errors.push("A video requires Facebook or TikTok.");
+      if (video && !facebook_enabled && !tiktok_enabled && instagram?.video !== video) errors.push("A video requires Facebook, TikTok or Instagram.");
       if(tiktok_caption!==undefined && !tiktok_enabled) errors.push("TikTok caption requires the TikTok target.");
+      if(tiktok_auto_music && !tiktok_enabled) errors.push("TikTok auto music requires the TikTok target.");
       if(tiktok_enabled && (tiktok_caption ?? message).length>captionLimit("tiktok",{photos:1,video:!!(tiktok_video||(tiktok_images===undefined&&!!video))})) errors.push("TikTok description exceeds its format limit.");
       if (video && images.length) errors.push("Facebook videos cannot be combined with photos.");
       if (video && link) errors.push("Facebook videos cannot also have a link preview.");
@@ -686,6 +709,8 @@ export function buildServer(env: Env, origin: string): McpServer {
         message,
         tiktok_caption:tiktok_caption ?? null,
         tiktok_title:tiktok_title ?? null,
+        tiktok_auto_music: tiktok_auto_music ?? false,
+        instagram: instagram ?? null,
         images,
         tiktok_images:tiktok_images??(tiktok_video?[]:tiktok_enabled?[...images]:null),
         tiktok_video:tiktok_video??(tiktok_enabled && !tiktok_images && video ? video : null),
