@@ -561,11 +561,15 @@ test("delete draft button removes an unapproved draft or rejected post, with no 
   // A stale version is refused.
   const stale=await call("/post/"+p.id+"/delete-draft",{expected_updated_at:"2020-01-01T00:00:00.000Z",confirmed_delete:"1"});
   assert.equal(stale.status,409);
-  assert.match(deleteCard(await stale.text()),/<p class="notice err" role="alert">Not deleted: this post changed since you opened it/);
+  const staleCard=deleteCard(await stale.text());
+  assert.match(staleCard,/<p class="notice err" role="alert">Not deleted: this post changed since you opened it, so the copy you submitted may be out of date\. The page below is current/);
+  assert.doesNotMatch(staleCard,/Reload the page/);
   assert.ok(await getPost(db,p.id));
   const expired=await call("/post/"+p.id+"/delete-draft",{expected_updated_at:p.updated_at,confirmed_delete:"1"},{csrf:"expired"});
   assert.equal(expired.status,403);
-  assert.match(deleteCard(await expired.text()),/<p class="notice err" role="alert">Not deleted: the form expired/);
+  const expiredCard=deleteCard(await expired.text());
+  assert.match(expiredCard,/<p class="notice err" role="alert">Not deleted: the form expired\. The page below is current/);
+  assert.doesNotMatch(expiredCard,/Reload the page/);
   assert.ok(await getPost(db,p.id));
   // Cross-origin and signed-out requests are refused.
   assert.equal((await call("/post/"+p.id+"/delete-draft",{expected_updated_at:p.updated_at,confirmed_delete:"1"},{origin:"https://evil.example"})).status,403);

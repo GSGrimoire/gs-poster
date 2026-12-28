@@ -1037,7 +1037,7 @@ async function postAction(req: Request, env: Env, session: Session, id: string, 
   const form = await req.formData();
   if (!(await checkCsrf(env, session, String(form.get("csrf") || "")))) {
     return postPage(env, session, id, action === "delete-draft"
-      ? { deleteError: "Not deleted: the form expired. Reload the page and try again." }
+      ? { deleteError: "Not deleted: the form expired. The page below is current, so check the delete card below before trying again." }
       : { error: "The form expired. Reload the page and try again." }, 403);
   }
 
@@ -1126,7 +1126,7 @@ async function postAction(req: Request, env: Env, session: Session, id: string, 
     const current = await getPost(env.DB, id);
     if (!current) return postPage(env, session, id, { error: "This post no longer exists." }, 404);
     if (current.updated_at !== String(form.get("expected_updated_at") || "")) {
-      return postPage(env, session, id, { deleteError: "Not deleted: this post changed since you opened it, so the copy you are looking at may be out of date. Reload the page, check it is still the draft you mean, then delete." }, 409);
+      return postPage(env, session, id, { deleteError: "Not deleted: this post changed since you opened it, so the copy you submitted may be out of date. The page below is current, so check it is still the draft you mean in the delete card below." }, 409);
     }
     const deleted = await deletePost(env.DB, id, ["draft", "rejected"], current.updated_at);
     if (!deleted) {
