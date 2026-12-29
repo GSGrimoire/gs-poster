@@ -23,7 +23,7 @@ GS Poster exposes public product and legal information for external platform rev
 - [Privacy Policy](https://gs-poster.goofyspook.workers.dev/privacy)
 - Reserved Login Kit callback: `https://gs-poster.goofyspook.workers.dev/tiktok/callback`
 
-TikTok Login Kit and manual inbox uploads are implemented, with optional private-only Direct Post tests for videos and photo carousels. TikTok does not follow GS Poster's calendar automatically. All TikTok transfers require explicit approval PIN and only granted TikTok permissions are used. Photos and direct-post videos require URL-prefix verification for short-lived public media links. See [TIKTOK_SETUP.md](./TIKTOK_SETUP.md) and [TIKTOK_APP_REVIEW.md](./TIKTOK_APP_REVIEW.md) for configuration and app-review limitations.
+TikTok Login Kit, inbox uploads and private-only Direct Post are implemented for videos and photo carousels. Each draft chooses Send to TikTok inbox (sent on PIN approval, finished in the app) or Direct Post (PIN approval queues it for the publish time; unaudited, so it lands private and is flipped to Everyone in TikTok). All TikTok sends require the explicit approval PIN and only granted TikTok permissions are used. Photos and direct-post videos require URL-prefix verification for short-lived public media links. See [TIKTOK_SETUP.md](./TIKTOK_SETUP.md) and [TIKTOK_APP_REVIEW.md](./TIKTOK_APP_REVIEW.md) for configuration and app-review limitations.
 
 ## Who can do what
 

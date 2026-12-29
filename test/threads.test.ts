@@ -319,7 +319,7 @@ test("a calendar move carries a waiting Threads job in the same transaction, and
   assert.equal((await getThreadsJob(db, p.id))!.due_at, later);
   await db.prepare("UPDATE threads_jobs SET status = 'preparing' WHERE post_id = ?").bind(p.id).run();
   const cur = (await getPost(db, p.id))!;
-  await assert.rejects(reschedulePost(env(), p.id, new Date(Date.now() + 3 * 86400_000), cur.updated_at, "gsgrimoire"), /Threads has started/);
+  await assert.rejects(reschedulePost(env(), p.id, new Date(Date.now() + 3 * 86400_000), cur.updated_at, "gsgrimoire"), /Instagram, Threads or TikTok has started/);
   assert.equal(await updateCalendarTime(db, p.id, new Date(Date.now() + 4 * 86400_000).toISOString(), cur.updated_at, false), false);
   assert.equal((await getPost(db, p.id))!.scheduled_at, later);
   assert.equal((await getThreadsJob(db, p.id))!.due_at, later);

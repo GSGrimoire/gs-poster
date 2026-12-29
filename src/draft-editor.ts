@@ -13,6 +13,7 @@ import { localToUtc, toLocalInput } from "./time.ts";
 import { captionLimit, checkTarget, PLATFORM_ORDER, PLATFORMS, platformRulesJson, FACEBOOK_CAPTION_MAX,
   STUDIO_CAPTION_IDS, type PlatformId, type TargetField, type TargetState } from "./platforms.ts";
 import type { TikTokReleasePlan } from "./tiktok-release.ts";
+import type { TikTokCreatorOptions } from "./tiktok.ts";
 import type { InstagramPlan } from "./instagram-publish.ts";
 import type { ThreadsPlan } from "./threads-publish.ts";
 import { parseGitHubUrl } from "./media.ts";
@@ -227,6 +228,11 @@ export function parseEditorForm(form: FormData, cur: Post, tz: string): EditorPa
   if (instagramOn && instagram && !savedInstagram && !instagram.video && !instagram.items.length)
     instagram.items = retainedPhotos.slice(0, INSTAGRAM_MAX_ITEMS).map(url => defaultItem(url, "pad"));
 
+  const tiktokModeRaw = form.get("tiktok_mode");
+  const tiktokMode = tiktokModeRaw === null ? cur.tiktok_mode ?? "inbox"
+    : tiktokModeRaw === "direct" || tiktokModeRaw === "inbox" ? tiktokModeRaw : null;
+  if (!tiktokMode) errors.push("Choose how TikTok gets this post: Send to TikTok inbox or Direct Post.");
+  const tiktokAutoMusic = tiktokModeRaw === null ? cur.tiktok_auto_music : form.get("tiktok_auto_music") === "1";
   const tiktokCaption = text(form, "tiktok_caption", cur.tiktok_caption ?? "").trim() || null;
   const tiktokTitle = text(form, "tiktok_title", cur.tiktok_title ?? "").trim();
   if (tiktokTitle.length > 90) errors.push("TikTok photo title cannot exceed 90 characters.");
@@ -264,6 +270,7 @@ export function parseEditorForm(form: FormData, cur: Post, tz: string): EditorPa
     threads,
     next: {
       message, tiktok_caption: tiktokCaption, tiktok_title: tiktokTitle || null,
+      tiktok_mode: tiktokMode ?? "inbox", tiktok_auto_music: tiktokAutoMusic,
       bluesky_enabled: blueskyOn, instagram_enabled: instagramOn, threads_enabled: threadsOn,
       images, tiktok_images: tiktokImages, video,
       tiktok_video: tiktokVideo, facebook_enabled: facebook, tiktok_enabled: tiktok,
@@ -286,6 +293,9 @@ export interface EditorView {
   xCard?: string;
   /** What the one-PIN release would send to TikTok (#61). */
   tiktokPlan?: TikTokReleasePlan;
+  /** Fresh creator info for the Direct Post release choices, when direct. */
+  tiktokCreator?: TikTokCreatorOptions | null;
+  tiktokCreatorError?: string;
   /** Whether this approval can also queue Instagram, and what it would post. */
   instagramPlan?: InstagramPlan;
   threadsPlan?: ThreadsPlan;
@@ -493,39 +503,63 @@ export function renderDraftEditor(v: EditorView): string {
   const ttPreview = ttOk ? (ttOk.type === "VIDEO"
     ? `<video class="tt-video" controls playsinline preload="metadata" src="/video/${id}/tiktok"></video>`
     : `<div class="tt-strip">${tt.images.slice(0, 12).map((source, i) => linkedThumbnail(imagePreviewUrl(p.id, i, source, "tiktok"), "TikTok photo " + (i + 1))).join("")}${ttOk.count > 12 ? `<span class="tt-more">+${ttOk.count - 12}</span>` : ""}</div>`) : "";
+  const ttDirect = ttOk?.mode === "direct";
+  const creator = v.tiktokCreator ?? null;
+  const privacyOptions = creator ? creator.privacy_level_options.map((value) =>
+    `<option value="${esc(value)}"${value !== "SELF_ONLY" ? " disabled" : ""}>${esc(value === "SELF_ONLY" ? "Only me (private, flip to Everyone in TikTok later)" : value + " (needs TikTok app audit)")}</option>`).join("") : "";
+  const ttDirectFields = ttDirect ? `
+          <p class="tt-now" role="note"><strong>Direct Post ${p.scheduled_at ? "at " + esc(v.whenText) : "within a few minutes of approval"}</strong>, as a private Only me post. This TikTok app is not audited, so TikTok only allows private Direct Posts and your TikTok account must be set to private when it posts. After it lands, change the post to Everyone in TikTok. Choose Send to TikTok inbox instead when you want a specific sound or to finish the post in the app.</p>
+          ${creator ? `<p class="hint">Posting to <strong>${esc(creator.creator_nickname)} (${esc(creator.creator_username)})</strong>.</p>
+          <label for="tt-privacy">Privacy (choose one, no default)</label>
+          <select id="tt-privacy" name="tiktok_privacy" required data-tt-required>
+            <option value="" selected>Choose privacy</option>${privacyOptions}
+          </select>
+          <label><input type="checkbox" name="tiktok_allow_comment" value="1"${creator.comment_disabled ? " disabled" : ""}> Allow comments${creator.comment_disabled ? " (disabled in your TikTok settings)" : ""}</label>
+          ${ttOk!.type === "VIDEO" ? `<label><input type="checkbox" name="tiktok_allow_duet" value="1"${creator.duet_disabled ? " disabled" : ""}> Allow Duets${creator.duet_disabled ? " (disabled in your TikTok settings)" : ""}</label>
+          <label><input type="checkbox" name="tiktok_allow_stitch" value="1"${creator.stitch_disabled ? " disabled" : ""}> Allow Stitches${creator.stitch_disabled ? " (disabled in your TikTok settings)" : ""}</label>` :
+            `<label><input type="checkbox" name="tiktok_auto_music_release" value="1"${p.tiktok_auto_music ? " checked" : ""}> Add TikTok recommended music (you can change it later in TikTok)</label>`}
+          <label><input type="checkbox" name="tiktok_commercial" value="1"> This content promotes a brand, product or service</label>
+          <label><input type="checkbox" name="tiktok_brand_organic" value="1"> Your brand (labelled Promotional content)</label>
+          <label><input type="checkbox" name="tiktok_brand_content" value="1"> Paid partnership (cannot be private, so unaudited Direct Post refuses it)</label>
+          <p class="hint">By posting, you agree to TikTok's Music Usage Confirmation.</p>` :
+            `<p class="notice err">${esc(v.tiktokCreatorError || "TikTok creator information could not be loaded, so Direct Post cannot be approved. Reload, reconnect TikTok, or switch this draft to Send to TikTok inbox.")}</p>`}
+          <label><input type="checkbox" name="is_aigc" value="1"> AI-generated content (declared to TikTok)</label>
+          <label><input type="checkbox" name="confirm_tiktok" value="1" required data-tt-required> I have the rights to this media and want GS Poster to Direct Post it privately ${p.scheduled_at ? "at the scheduled time" : "now"}.</label>` : `
+          <p class="tt-now" role="note"><strong>Sent to your TikTok inbox the moment you approve</strong>${scheduledOthers ? `, even though ${p.facebook_enabled && p.bluesky ? "Facebook and Bluesky are" : p.facebook_enabled ? "Facebook is" : "Bluesky is"} scheduled for ${esc(v.whenText)}` : ""}. Nothing is published on TikTok: you finish and post it in the TikTok app, where you can add a specific sound.</p>
+          <label><input type="checkbox" name="is_aigc" value="1"> AI-generated content (declared to TikTok)</label>
+          <label><input type="checkbox" name="confirm_tiktok" value="1" required data-tt-required> I have the rights to this media and want it sent to TikTok now.</label>`;
   const ttBlock = ttOk ? `
       <fieldset class="tt-release">
         <legend class="sr-only">TikTok</legend>
-        <label class="tt-target"><input type="checkbox" name="target_tiktok" value="1" checked data-tt-toggle> ${ttOk.retry ? "Send again: " : ""}TikTok | ${ttOk.type === "VIDEO" ? "video" : ttOk.count + "-photo carousel"} to your inbox</label>
+        <label class="tt-target"><input type="checkbox" name="target_tiktok" value="1" checked data-tt-toggle> ${ttOk.retry ? "Send again: " : ""}TikTok | ${ttOk.type === "VIDEO" ? "video" : ttOk.count + "-photo carousel"} ${ttDirect ? "by Direct Post (private)" : "to your inbox"}</label>
         <div class="tt-details" data-tt-details>
           ${ttPreview}
-          <p class="hint">${ttOk.type === "VIDEO"
+          <p class="hint">${ttOk.type === "VIDEO" && !ttDirect
             ? "TikTok takes no caption for inbox videos; add it in the app."
             : `Title: <strong>${esc(ttOk.title)}</strong>. Caption: ${esc(ttOk.caption.slice(0, 140))}${ttOk.caption.length > 140 ? "..." : ""} `}</p>
-          <p class="tt-now" role="note"><strong>Sent to your TikTok inbox the moment you approve</strong>${scheduledOthers ? `, even though ${p.facebook_enabled && p.bluesky ? "Facebook and Bluesky are" : p.facebook_enabled ? "Facebook is" : "Bluesky is"} scheduled for ${esc(v.whenText)}` : ""}. Nothing is published on TikTok: you finish and post it in the TikTok app.</p>
-          <label><input type="checkbox" name="is_aigc" value="1"> AI-generated content (declared to TikTok)</label>
-          <label><input type="checkbox" name="confirm_tiktok" value="1" required data-tt-required> I have the rights to this media and want it sent to TikTok now.</label>
+          ${ttDirectFields}
         </div>
       </fieldset>` : ttPlan && !ttPlan.ok && ttPlan.offered ? `${actionWarning(ttPlan.reason, releaseLink("tiktok", ttPlan.reason), "e")}` : "";
   const effects = [
-    ...(ttOk ? [`<li><strong>Now:</strong> TikTok inbox</li>`] : []),
+    ...(ttOk && !ttDirect ? [`<li><strong>Now:</strong> TikTok inbox</li>`] : []),
+    ...(ttOk && ttDirect ? [`<li><strong>${p.scheduled_at ? esc(v.whenText) : "Now"}:</strong> TikTok Direct Post (private)</li>`] : []),
     ...(fbBs || igOk || thOk ? [`<li><strong>${p.scheduled_at ? esc(v.whenText) : "Now"}:</strong> ${[p.facebook_enabled ? "Facebook" : "", p.bluesky ? "Bluesky" : "", igOk ? "Instagram" : "", thOk ? "Threads" : ""].filter(Boolean).join(", ")}</li>`] : []),
   ];
   const targetCount = (fbBs ? 1 : 0) + (ttOk ? 1 : 0) + (igOk ? 1 : 0) + (thOk ? 1 : 0);
-  const buttonText = targetCount > 1 ? "Approve selected targets" : ttOk ? "Approve and send to TikTok inbox" : p.scheduled_at ? "Approve and schedule" : "Approve and post now";
+  const buttonText = targetCount > 1 ? "Approve selected targets" : ttOk ? (ttDirect ? (p.scheduled_at ? "Approve and schedule TikTok Direct Post" : "Approve TikTok Direct Post") : "Approve and send to TikTok inbox") : p.scheduled_at ? "Approve and schedule" : "Approve and post now";
   const release = canRelease ? `
     <form method="post" action="/post/${id}/approve" class="release-card" id="release-form">
       <input type="hidden" name="csrf" value="${esc(v.csrf)}">
       <input type="hidden" name="expected_updated_at" value="${esc(p.updated_at)}">
       <div class="eyebrow">Release</div>
-      <h3>${!fbBs && !igOk && !thOk ? "Send to your TikTok inbox" : p.scheduled_at ? "Schedule for " + esc(v.whenText) : "Post as soon as you approve"}</h3>
+      <h3>${!fbBs && !igOk && !thOk && ttOk && !ttDirect ? "Send to your TikTok inbox" : p.scheduled_at ? "Schedule for " + esc(v.whenText) : "Post as soon as you approve"}</h3>
       ${releaseTargets}
       ${p.facebook_enabled && p.video ? helpTip("Facebook video limit", "Facebook accepts video up to 20 MB. Replace a larger video or deselect Facebook before approval.") : ""}
       ${v.releaseProblems.length && fbBs ? `<ul class="action-checks">${v.releaseProblems.map(({message, platform}) =>
         `<li>${actionWarning(message, releaseLink(platform, message), "e")}</li>`).join("")}</ul>` : ""}
       ${p.facebook_enabled && p.images.length > 12 ? `<label><input type="checkbox" name="reviewed_all_images" value="1" required> I reviewed all ${p.images.length} Facebook photos.</label>` : ""}
       ${v.mediaLooksPending ? `<label><input type="checkbox" name="publish_without_media" value="1"> The name says media is pending, but Facebook has none. Publish without media anyway.</label>` : ""}
-      ${fbBs && p.scheduled_at ? `<label class="rollover"><input type="checkbox" name="auto_rollover" value="1"> Automatically move to the next valid time if necessary</label>
+      ${(fbBs || ttDirect) && p.scheduled_at ? `<label class="rollover"><input type="checkbox" name="auto_rollover" value="1"> Automatically move to the next valid time if necessary</label>
       ${helpTip("Automatic schedule adjustment", "If the time is too close, this moves it to the earliest valid time. Otherwise you need to pick a new time.")}` : ""}
       ${igBlock}
       ${thBlock}
@@ -806,6 +840,12 @@ export function renderDraftEditor(v: EditorView): string {
             <button type="button" class="copy-cap" data-copy-to="ed-tiktok" data-copy-from="ed-message">Copy Facebook caption</button></div>
           <textarea id="ed-tiktok" name="tiktok_caption" data-max="${captionLimit("tiktok", { photos: 1, video: !!(ttShared ? p.video : tt.video) })}" data-caption="tiktok" placeholder="Leave empty to reuse the Facebook caption">${esc(p.tiktok_caption ?? "")}</textarea>
           <div class="field-meter"></div>
+          <fieldset class="tt-mode">
+            <legend>How TikTok gets this post</legend>
+            <label><input type="radio" name="tiktok_mode" value="inbox"${(p.tiktok_mode ?? "inbox") === "inbox" ? " checked" : ""}> Send to TikTok inbox. Sent the moment you approve, whatever the calendar time. You finish and publish in the TikTok app, where you can add a specific sound.</label>
+            <label><input type="radio" name="tiktok_mode" value="direct"${p.tiktok_mode === "direct" ? " checked" : ""}> Direct Post at the publish time. Lands on your profile as a private Only me post, because this TikTok app is not audited, and your account must be private when it posts. Flip it to Everyone in TikTok afterwards.</label>
+            <label><input type="checkbox" name="tiktok_auto_music" value="1"${p.tiktok_auto_music ? " checked" : ""}> Photo carousel: add TikTok recommended music on Direct Post. No effect on inbox, where music is added in the app.</label>
+          </fieldset>
           <input type="hidden" name="tt_copy_fb" id="tt-copy-fb-flag" value="0">
           ${p.images.length ? `<div class="row help-heading"><button type="button" id="tt-copy-fb">Use Facebook photos for TikTok</button>
           ${helpTip("Copying Facebook photos to TikTok", "Replaces the TikTok gallery. After saving, prepare any linked GitHub photos for TikTok.")}</div>` : ""}
@@ -1661,7 +1701,7 @@ export const DRAFT_EDITOR_JS = INSTAGRAM_PLAN_JS + String.raw`
   if (ttToggle) {
     const sync = () => {
       document.querySelector("[data-tt-details]").hidden = !ttToggle.checked;
-      document.querySelector("[data-tt-required]").required = ttToggle.checked;
+      document.querySelectorAll("[data-tt-required]").forEach(el => { el.required = ttToggle.checked; });
     };
     ttToggle.addEventListener("change", sync);
     sync();

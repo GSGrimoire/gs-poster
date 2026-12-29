@@ -4,6 +4,7 @@
  */
 import type { Env } from "./env.ts";
 import {getTikTokInboxTransfer} from "./tiktok-inbox.ts";
+import { cancelScheduledTikTok, getTikTokJob } from "./tiktok-direct.ts";
 import { audit, rejectDraft, claimForPublish, claimDueBluesky, claimFailedBluesky, dueBlueskyIds, getPost, listPosts, setBlueskyStatus, updatePost, updateCalendarTime, updateCalendarCaptions, reopenCancelledDraft, reopenFailedDraft, type Post, type ApprovalSnapshot, tiktokMedia } from "./db.ts";
 import { publishBluesky } from "./bluesky.ts";
 import { createFeedPost, createPageVideo, assertFacebookVideoSize, getPageVideoInfo, deleteFbPost, getPostInfo, uploadUnpublishedPhoto, rescheduleFbPost, editFbCaption, normalizeCaption } from "./facebook.ts";
@@ -281,7 +282,7 @@ export async function reschedulePost(
   if ((p.status === "draft" || p.status === "rejected") && !p.approved_at) {
     const saved = await updateCalendarTime(env.DB, id, nextIso, version, false);
     if (!saved) throw new Error((await instagramStarted(env.DB, id))
-      ? "Instagram or Threads has started publishing this post, so its time can no longer be moved."
+      ? "Instagram, Threads or TikTok has started publishing this post, so its time can no longer be moved."
       : "Draft changed before rescheduling. Reload.");
     await audit(env.DB, actor, "draft-rescheduled", id, nextIso);
     return;
@@ -302,7 +303,7 @@ export async function reschedulePost(
   // Refuse before touching Facebook. The D1 write below re-checks this in the
   // same transaction that moves a waiting Instagram job, so a race still fails safe.
   if (await instagramStarted(env.DB, id)) {
-    throw new Error("Instagram or Threads has started publishing this post, so its time can no longer be moved.");
+    throw new Error("Instagram, Threads or TikTok has started publishing this post, so its time can no longer be moved.");
   }
   const before = Math.floor(Date.parse(p.scheduled_at) / 1000);
   const after = Math.floor(newTime.getTime() / 1000);
@@ -338,7 +339,8 @@ export async function reschedulePost(
 /** True once an approved Instagram or Threads job for this post is under way. */
 async function instagramStarted(db: D1Database, id: string): Promise<boolean> {
   const started = (s?: string) => s === "preparing" || s === "processing" || s === "sending";
-  return started((await getInstagramJob(db, id))?.status) || started((await getThreadsJob(db, id))?.status);
+  return started((await getInstagramJob(db, id))?.status) || started((await getThreadsJob(db, id))?.status)
+    || started((await getTikTokJob(db, id))?.status);
 }
 
 /** Change unreleased captions through the same human-authenticated, PIN-gated path. */
@@ -422,7 +424,12 @@ export async function cancelScheduled(env: Env, id: string, actor: string): Prom
   if (threadsJob && !["scheduled", "cancelled", "published"].includes(threadsJob.status)) {
     throw new Error("Threads has started publishing or has an unresolved result. Reconcile or cancel it from the Threads card with your PIN first. No schedules were cancelled.");
   }
-  if (!fbScheduled && !bsScheduled && !igScheduled && !thScheduled) throw new Error("No scheduled target remains to cancel.");
+  const tiktokJob = await getTikTokJob(env.DB, id);
+  const ttScheduled = tiktokJob?.status === "scheduled";
+  if (tiktokJob && !["scheduled", "cancelled", "done"].includes(tiktokJob.status)) {
+    throw new Error("TikTok Direct Post has started publishing or has an unresolved result. Reconcile or cancel it from the TikTok card with your PIN first. No schedules were cancelled.");
+  }
+  if (!fbScheduled && !bsScheduled && !igScheduled && !thScheduled && !ttScheduled) throw new Error("No scheduled target remains to cancel.");
 
   // Stop the Worker queue first, before any potentially slow Facebook API call.
   let stoppedBluesky = false;
@@ -442,14 +449,21 @@ export async function cancelScheduled(env: Env, id: string, actor: string): Prom
     if (stoppedInstagram) await env.DB.prepare("UPDATE instagram_jobs SET status = 'scheduled' WHERE post_id = ? AND status = 'cancelled'").bind(id).run();
     throw new Error("Threads has started publishing; it could not be cancelled.");
   }
+  const stoppedTikTok = ttScheduled ? await cancelScheduledTikTok(env.DB, id) : false;
+  if (ttScheduled && !stoppedTikTok) {
+    if (stoppedBluesky) await setBlueskyStatus(env.DB, id, { status: "scheduled" }, ["cancelled"]);
+    if (stoppedInstagram) await env.DB.prepare("UPDATE instagram_jobs SET status = 'scheduled' WHERE post_id = ? AND status = 'cancelled'").bind(id).run();
+    if (stoppedThreads) await env.DB.prepare("UPDATE threads_jobs SET status = 'scheduled' WHERE post_id = ? AND status = 'cancelled'").bind(id).run();
+    throw new Error("TikTok Direct Post has started publishing; it could not be cancelled.");
+  }
   try {
     if (fbScheduled) await deleteFbPost(env, post.fb_post_id!);
   } catch (e) {
     if (stoppedBluesky) await setBlueskyStatus(env.DB, id, { status: "scheduled" }, ["cancelled"]);
     if (stoppedInstagram) await env.DB.prepare("UPDATE instagram_jobs SET status = 'scheduled' WHERE post_id = ? AND status = 'cancelled'").bind(id).run();
-    if (stoppedThreads) {
-      await audit(env.DB, actor, "threads-cancelled", id, "combined cancellation; Facebook unconfirmed").catch(() => undefined);
-      throw new Error("Threads was stopped. Facebook cancellation could not be confirmed. Check the Facebook schedule before trying again.", { cause: e });
+    if (stoppedThreads || stoppedTikTok) {
+      await audit(env.DB, actor, "combined-cancelled", id, "combined cancellation; Facebook unconfirmed").catch(() => undefined);
+      throw new Error("The Worker queues were stopped. Facebook cancellation could not be confirmed. Check the Facebook schedule before trying again.", { cause: e });
     }
     throw e;
   }
@@ -459,7 +473,7 @@ export async function cancelScheduled(env: Env, id: string, actor: string): Prom
     await updatePost(env.DB, id, { status: "cancelled" }, ["scheduled"]);
   }
   await audit(env.DB, actor, "cancelled-targets", id,
-    [fbScheduled ? "facebook" : null, stoppedBluesky ? "bluesky" : null, stoppedInstagram ? "instagram" : null, stoppedThreads ? "threads" : null].filter(Boolean).join(","));
+    [fbScheduled ? "facebook" : null, stoppedBluesky ? "bluesky" : null, stoppedInstagram ? "instagram" : null, stoppedThreads ? "threads" : null, stoppedTikTok ? "tiktok" : null].filter(Boolean).join(","));
 }
 
 /**
@@ -521,6 +535,7 @@ export async function refreshScheduled(env: Env): Promise<void> {
       if (!info) {
         if (p.bluesky?.status === "scheduled") await setBlueskyStatus(env.DB, p.id, { status: "cancelled" }, ["scheduled"]);
         await cancelScheduledInstagram(env.DB, p.id);
+        await cancelScheduledTikTok(env.DB, p.id);
         await updatePost(env.DB, p.id, { status: "cancelled", note: "Removed on Facebook" }, ["scheduled"]);
       } else if (info.is_published) {
         await updatePost(env.DB, p.id, { status: "published", permalink: info.permalink_url ?? null }, ["scheduled"]);

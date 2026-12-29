@@ -76,6 +76,16 @@ export function canRetryTikTokTransfer(transfer: TikTokInboxTransfer): boolean {
       retryableFailures.includes(transfer.failure_code ?? ""));
 }
 
+/** Immediate sends must not bypass an approved scheduled Direct Post job. */
+export async function assertNoTikTokDirectJob(db: D1Database, postId: string): Promise<void> {
+  await ensureTikTokInboxSchema(db);
+  const job = await db.prepare(
+    "SELECT status FROM tiktok_jobs WHERE post_id = ? AND status <> 'cancelled'")
+    .bind(postId).first<{ status: string }>().catch(() => null);
+  if (job) throw new Error("This post already has an approved TikTok Direct Post (" + job.status +
+    "), so it cannot also be sent to TikTok now. Cancel the Direct Post with your PIN in the TikTok card first, then send it immediately if you still want to.");
+}
+
 export async function claimTikTokTransfer(
   db: D1Database, postId: string, expectedVersion: string, media: string, actor: string,
   mode: "MEDIA_UPLOAD" | "DIRECT_POST", mediaType: "PHOTO" | "VIDEO",
@@ -96,6 +106,35 @@ export async function claimTikTokTransfer(
     .bind(media,now,now,actor,mode,mediaType,postId,expectedVersion,...retryableFailures).run();
   if (claim.meta.changes !== 1)
     throw new Error("This post changed or a TikTok transfer already exists. Reload and check its status before sending.");
+  return now;
+}
+
+/**
+ * Claim a transfer for an approved Direct Post job that has crossed its
+ * one-way sending barrier. Fenced on the job, not the post version, because
+ * sibling approvals may have moved the post version after PIN approval.
+ * Same duplicate barrier as claimTikTokTransfer.
+ */
+export async function claimTikTokTransferForJob(
+  db: D1Database, postId: string, media: string, actor: string, mediaType: "PHOTO" | "VIDEO",
+): Promise<string> {
+  const now = new Date().toISOString();
+  const claim = await db.prepare(`INSERT INTO tiktok_inbox_transfers
+    (post_id,status,publish_id,media_ref,created_at,updated_at,sent_by,error,remote_status,post_mode,media_type,post_version)
+    SELECT id,'transferring',NULL,?,?,?,?,NULL,NULL,'DIRECT_POST',?,updated_at FROM posts
+    WHERE id=? AND tiktok_enabled=1
+      AND EXISTS (SELECT 1 FROM tiktok_jobs k WHERE k.post_id=posts.id AND k.status='sending')
+    ON CONFLICT(post_id) DO UPDATE SET status='transferring',publish_id=NULL,media_ref=excluded.media_ref,
+      created_at=excluded.created_at,updated_at=excluded.updated_at,sent_by=excluded.sent_by,error=NULL,
+      remote_status=NULL,post_mode=excluded.post_mode,media_type=excluded.media_type,
+      post_version=excluded.post_version,failure_code=NULL
+    WHERE (tiktok_inbox_transfers.status IN ('rejected','cleared') AND tiktok_inbox_transfers.publish_id IS NULL)
+       OR (tiktok_inbox_transfers.status='failed' AND tiktok_inbox_transfers.remote_status='FAILED'
+         AND tiktok_inbox_transfers.publish_id IS NOT NULL
+         AND tiktok_inbox_transfers.failure_code IN (${retryableFailures.map(() => "?").join(",")}))`)
+    .bind(media,now,now,actor,mediaType,postId,...retryableFailures).run();
+  if (claim.meta.changes !== 1)
+    throw new Error("A TikTok transfer already exists for this post, so nothing was sent again. Check the TikTok card.");
   return now;
 }
 
@@ -207,6 +246,7 @@ export async function startTikTokInboxTransfer(
      post.status==="rejected")
     throw new Error("This post cannot be transferred in its current state.");
   if(!post.tiktok_enabled)throw new Error("TikTok is not selected for this draft.");
+  await assertNoTikTokDirectJob(env.DB,postId);
   const media=tiktokMedia(post).video;
   if(!media)throw new Error("Attach an MP4 video to the post first.");
   if(!/^upload:\/\/[a-f0-9]{32}\.mp4$/.test(media))

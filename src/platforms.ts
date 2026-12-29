@@ -76,7 +76,7 @@ export const PLATFORMS: Record<PlatformId, PlatformRules> = {
     graphemes: false, maxPhotos: TIKTOK_PHOTO_MAX, textOnly: false, mixPhotoVideo: false, altRequired: false,
     aspect: { min: 0.5, max: 0.6, label: "9:16",
       outside: "TikTok shows other shapes full width with bars above and below." },
-    delivery: "Sent to your TikTok inbox. You add sound and post in the app.",
+    delivery: "Inbox: sent on approval, you add sound and post in the app. Direct Post: private at the set time, flip to Everyone in TikTok.",
   },
   instagram: {
     id: "instagram", label: "Instagram",

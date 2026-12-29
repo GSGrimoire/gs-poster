@@ -9,6 +9,7 @@ import type { Env } from "./env.ts";
 import { missingSecrets } from "./env.ts";
 import { checkInstagram, getInstagramJob, instagramFreezeProblem } from "./instagram-publish.ts";
 import { checkThreads, getThreadsJob, threadsFreezeProblem } from "./threads-publish.ts";
+import { getTikTokJob, tiktokFreezeProblem } from "./tiktok-direct.ts";
 import { getTikTokInboxTransfer } from "./tiktok-inbox.ts";
 import { audit, createPost, deletePost, getPost, listPosts, saveEditorDraft, type Post, type PostStatus, type BlueskyDraft, THREADS_MEDIA, THREADS_TEXT_MAX } from "./db.ts";
 import { checkPage, listPagePosts } from "./facebook.ts";
@@ -70,6 +71,7 @@ function view(env: Env, origin: string, p: Post) {
     tiktok_caption: p.tiktok_caption,
     tiktok_title: p.tiktok_title,
     tiktok_auto_music: p.tiktok_auto_music === true,
+    tiktok_mode: p.tiktok_mode ?? "inbox",
     images: p.images,
     tiktok_images:p.tiktok_images,
     tiktok_video:p.tiktok_video,
@@ -184,6 +186,7 @@ const updateDraftSchema = z.object({
         tiktok_caption:z.string().max(4000).nullable().optional().describe("Separate TikTok caption. Null removes override; otherwise can contain hashtags. TikTok video limit 2,200, photo limit 4,000 characters."),
         tiktok_title:z.string().max(90).nullable().optional().describe("PUBLIC TikTok photo carousel title, up to 90 characters. Never use the internal GS Poster label as the public title. Missing title blocks photo transfer until the editor sets one."),
         tiktok_auto_music:z.boolean().optional().describe("Photo carousel preference: on Direct Post, TikTok adds recommended music, which Gus can change later in TikTok. It has no effect on inbox transfer, where music is added in the TikTok app."),
+        tiktok_mode:z.enum(["inbox","direct"]).optional().describe("How TikTok gets this draft. inbox (default): sent to Gus TikTok inbox the moment he PIN-approves, he finishes and publishes in the app and can add a specific sound. direct: PIN approval queues a scheduled Direct Post at publish_at; the TikTok app is not audited, so it lands as a private Only me post, his account must be private when it posts, and he flips it to Everyone in TikTok afterwards. Never promise public Direct Post."),
         facebook_enabled: z.boolean().optional(),
         bluesky: blueskySchema.nullable().optional().describe("Bluesky target. Null disables publication while retaining previous caption, media and settings for reactivation."),
         images: imageList.optional(),
@@ -209,7 +212,7 @@ const updateDraftSchema = z.object({
 export async function handleUpdateDraft(
   env:Env,origin:string,login:string,input:z.infer<typeof updateDraftSchema>,
 ){
-  const {id, message, tiktok_caption, tiktok_title, tiktok_auto_music, images,tiktok_images,tiktok_video,video, link, publish_at, label, release, facebook_enabled, bluesky, instagram, threads, group_suggestions, expected_updated_at}=input;
+  const {id, message, tiktok_caption, tiktok_title, tiktok_auto_music, tiktok_mode, images,tiktok_images,tiktok_video,video, link, publish_at, label, release, facebook_enabled, bluesky, instagram, threads, group_suggestions, expected_updated_at}=input;
       if(!isCurrentEditor(env,login))return fail("Editor access is no longer authorized.");
       const cur = await getPost(env.DB, id);
       if (!cur) return fail(`No post with id ${id}.`);
@@ -275,6 +278,7 @@ export async function handleUpdateDraft(
       const nextTikTokCaption=tiktok_caption===undefined?cur.tiktok_caption:tiktok_caption;
       if(tiktok_caption!==undefined && !cur.tiktok_enabled) errors.push("TikTok caption requires the TikTok target.");
       if(tiktok_auto_music && !cur.tiktok_enabled) errors.push("TikTok auto music requires the TikTok target.");
+      if(tiktok_mode !== undefined && !cur.tiktok_enabled) errors.push("TikTok mode requires the TikTok target.");
       if(cur.tiktok_enabled && (nextTikTokCaption ?? nextMessage).length>captionLimit("tiktok",{photos:1,video:!!(nextTTImages===null?nextVideo:nextTTVideo)})) errors.push("TikTok description exceeds its format limit.");
       if (nextVideo && nextImages.length) errors.push("Facebook videos cannot be combined with photos.");
       if (nextVideo && checkVideoUrl(nextVideo)) errors.push(checkVideoUrl(nextVideo)!);
@@ -295,6 +299,9 @@ export async function handleUpdateDraft(
       const thFrozen = threadsFreezeProblem(await getThreadsJob(env.DB, id), cur,
         { scheduled_at: time.when?.toISOString() ?? null, threads_enabled: threadsOn });
       if (thFrozen) errors.push(thFrozen);
+      const ttFrozen = tiktokFreezeProblem(await getTikTokJob(env.DB, id), cur,
+        { scheduled_at: time.when?.toISOString() ?? null, tiktok_enabled: cur.tiktok_enabled === true, tiktok_mode });
+      if (ttFrozen) errors.push(ttFrozen);
       if (errors.length) return fail("Not saved. Fix these and try again.", { problems: errors, warnings: checks.warnings });
       // One fenced D1 transaction for the post row AND its Bluesky target (#63).
       // facebook_enabled is written to posts, which is what approval reads.
@@ -305,7 +312,7 @@ export async function handleUpdateDraft(
       let version: string | null;
       try {
         version = await saveEditorDraft(env.DB, id, baseVersion, {
-          message: nextMessage, tiktok_caption: nextTikTokCaption, tiktok_title: tiktok_title === undefined ? cur.tiktok_title ?? null : tiktok_title, tiktok_auto_music: tiktok_auto_music === undefined ? cur.tiktok_auto_music : tiktok_auto_music,
+          message: nextMessage, tiktok_caption: nextTikTokCaption, tiktok_title: tiktok_title === undefined ? cur.tiktok_title ?? null : tiktok_title, tiktok_auto_music: tiktok_auto_music === undefined ? cur.tiktok_auto_music : tiktok_auto_music, tiktok_mode: tiktok_mode === undefined ? cur.tiktok_mode : tiktok_mode,
           bluesky_enabled: blueskyOn, instagram_enabled: instagramOn, threads_enabled: threadsOn,
           images: nextImages, tiktok_images: nextTTImages,
           video: nextVideo, tiktok_video: nextTTVideo,
@@ -339,6 +346,7 @@ export async function handleUpdateDraft(
       if (saved.message !== nextMessage) mismatch.push("message");
        if (tiktok_title !== undefined && saved.tiktok_title !== tiktok_title) mismatch.push("tiktok_title");
        if (tiktok_auto_music !== undefined && !!saved.tiktok_auto_music !== tiktok_auto_music) mismatch.push("tiktok_auto_music");
+       if (tiktok_mode !== undefined && (saved.tiktok_mode ?? "inbox") !== tiktok_mode) mismatch.push("tiktok_mode");
       if (instagram !== undefined && JSON.stringify(saved.instagram) !== JSON.stringify(instagram ? { ...instagram, ...(instagram.video ? { video: instagram.video } : { video: undefined }) } : instagram)) mismatch.push("instagram");
       if (threads !== undefined && JSON.stringify(saved.threads ?? null) !== JSON.stringify(threads)) mismatch.push("threads");
       if (group_suggestions !== undefined && JSON.stringify(saved.group_suggestions) !== JSON.stringify(normalizeGroupSuggestions(group_suggestions))) mismatch.push("group_suggestions");
@@ -364,6 +372,8 @@ export async function handleDeleteDraft(env:Env,login:string,id:string){
     if(job&&job.status!=="cancelled")return fail("Not deleted: Gus approved this post for Instagram. Only he can stop that, with his PIN, in the Instagram card on the review site.");
     const th=await getThreadsJob(env.DB,id).catch(()=>null);
     if(th&&th.status!=="cancelled")return fail("Not deleted: Gus approved this post for Threads. Only he can stop that, with his PIN, in the Threads card on the review site.");
+    const ttJob=await getTikTokJob(env.DB,id).catch(()=>null);
+    if(ttJob&&ttJob.status!=="cancelled")return fail("Not deleted: Gus approved this post for TikTok Direct Post ("+ttJob.status+"). Only he can stop that, with his PIN, in the TikTok card on the review site.");
     const tt=await getTikTokInboxTransfer(env.DB,id).catch(()=>null);
     if(tt&&!((tt.status==="rejected"||tt.status==="cleared")&&!tt.publish_id))
       return fail("Not deleted: a TikTok transfer for this post is recorded as "+tt.status+", so the media may already be in Gus's TikTok inbox. Only Gus can resolve that, in the TikTok card on the review site.");
@@ -478,7 +488,8 @@ const toolDefinitions = {
       facebook_enabled: z.boolean().default(true).describe("Select Facebook target. False is allowed when Bluesky, TikTok or Instagram is selected."),
       instagram: instagramSchema.optional().describe("Optional Instagram carousel or Reel target, prepared only until Gus approves it with his PIN."),
       tiktok_auto_music:z.boolean().default(false).describe("Photo carousel preference: on Direct Post, TikTok adds recommended music, which Gus can change later in TikTok. No effect on inbox transfer."),
-      tiktok_enabled: z.boolean().default(false).describe("Select TikTok as an independent draft target. Upload or direct publication on TikTok is a separate explicit PIN-approved web action. GS Poster does not automatically schedule TikTok releases."),
+      tiktok_mode:z.enum(["inbox","direct"]).default("inbox").describe("How TikTok gets this draft. inbox (default): sent to Gus TikTok inbox the moment he PIN-approves, he finishes and publishes in the app and can add a specific sound. direct: PIN approval queues a scheduled Direct Post at publish_at; the TikTok app is not audited, so it lands as a private Only me post, his account must be private when it posts, and he flips it to Everyone in TikTok afterwards. Never promise public Direct Post."),
+      tiktok_enabled: z.boolean().default(false).describe("Select TikTok as an independent draft target. Nothing reaches TikTok until Gus PIN-approves on the review site: inbox sends immediately on approval, direct queues a private Direct Post for publish_at."),
       bluesky: blueskySchema.optional().describe("Optional Bluesky target with its own caption, image alt descriptions and free Patreon link card."),
       images: imageList.optional(),
       tiktok_images:imageList.optional().describe("Independent TikTok carousel (up to 35). Omitted means legacy shared Facebook gallery."),
@@ -660,7 +671,7 @@ export function buildServer(env: Env, origin: string): McpServer {
   server.registerTool(
     "draft_post",
     toolDefinitions.draft_post,
-    async ({ message, tiktok_caption, tiktok_title, tiktok_auto_music, instagram, images = [], tiktok_images,tiktok_video,video, link, publish_at, label, release, facebook_enabled, tiktok_enabled, bluesky, group_suggestions }) => {
+    async ({ message, tiktok_caption, tiktok_title, tiktok_auto_music, tiktok_mode, instagram, images = [], tiktok_images,tiktok_video,video, link, publish_at, label, release, facebook_enabled, tiktok_enabled, bluesky, group_suggestions }) => {
       const login=currentOwner(env);
       if(!login)return fail("Editor access is no longer authorized.");
       const privateErrors=await checkOwnedDraftMedia(env,login,[
@@ -700,6 +711,7 @@ export function buildServer(env: Env, origin: string): McpServer {
       if (video && !facebook_enabled && !tiktok_enabled && instagram?.video !== video) errors.push("A video requires Facebook, TikTok or Instagram.");
       if(tiktok_caption!==undefined && !tiktok_enabled) errors.push("TikTok caption requires the TikTok target.");
       if(tiktok_auto_music && !tiktok_enabled) errors.push("TikTok auto music requires the TikTok target.");
+      if(tiktok_mode === "direct" && !tiktok_enabled) errors.push("TikTok direct mode requires the TikTok target.");
       if(tiktok_enabled && (tiktok_caption ?? message).length>captionLimit("tiktok",{photos:1,video:!!(tiktok_video||(tiktok_images===undefined&&!!video))})) errors.push("TikTok description exceeds its format limit.");
       if (video && images.length) errors.push("Facebook videos cannot be combined with photos.");
       if (video && link) errors.push("Facebook videos cannot also have a link preview.");
@@ -710,6 +722,7 @@ export function buildServer(env: Env, origin: string): McpServer {
         tiktok_caption:tiktok_caption ?? null,
         tiktok_title:tiktok_title ?? null,
         tiktok_auto_music: tiktok_auto_music ?? false,
+        tiktok_mode: tiktok_mode ?? "inbox",
         instagram: instagram ?? null,
         images,
         tiktok_images:tiktok_images??(tiktok_video?[]:tiktok_enabled?[...images]:null),

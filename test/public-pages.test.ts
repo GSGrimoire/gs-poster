@@ -22,7 +22,8 @@ test("privacy page discloses encrypted TikTok account authorization and manual i
   for(const phrase of ["GitHub","Cloudflare","Facebook","Bluesky","45-day","TikTok","request","session cookies"])
     assert.ok(text.includes(phrase), "Missing policy section: "+phrase);
   assert.match(text,/If an editor connects TikTok/);
-  assert.match(text,/Direct Post testing requires separate video.publish/);
+  assert.match(text,/Direct Post requires separate video.publish permission/);
+  assert.match(text,/restricted to private visibility while the app is unaudited/);
 });
 test("public terms explain human review, media responsibility and third party rules",async()=>{
   const text=await publicPage("terms").text();

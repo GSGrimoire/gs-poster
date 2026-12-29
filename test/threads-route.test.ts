@@ -451,7 +451,7 @@ test("an unconfirmed Facebook cancellation cannot restart a stopped Threads job"
   ]);
   const res = await post(`/post/${p.id}/cancel`, { pin: PIN });
   assert.equal(res.status, 409);
-  assert.match(await res.text(), /Threads was stopped. Facebook cancellation could not be confirmed/);
+  assert.match(await res.text(), /The Worker queues were stopped. Facebook cancellation could not be confirmed/);
   assert.equal((await getPost(db, p.id))!.status, "scheduled");
   assert.equal((await getThreadsJob(db, p.id))!.status, "cancelled");
 });

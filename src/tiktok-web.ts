@@ -140,17 +140,17 @@ export async function tiktokSettings(env:Env,session:Session,notice=""):Promise<
       <input name="csrf" type="hidden" value="${esc(csrf)}">
       <p><label><input type="checkbox" checked disabled> Read basic account profile (required)</label></p>
       <p><label><input type="checkbox" name="video.upload" value="1" checked> Upload videos and photo carousels to your TikTok inbox for manual publication</label></p>
-      ${TIKTOK_DIRECT_POST_VISIBLE?'<p><label><input type="checkbox" name="video.publish" value="1"> Request direct publishing access (private testing; separate explicit consent required)</label></p>':""}
+      ${TIKTOK_DIRECT_POST_VISIBLE?'<p><label><input type="checkbox" name="video.publish" value="1"> Request Direct Post access (private while unaudited; separate explicit consent required)</label></p>':""}
       <label for="tt-connect-pin">Approval PIN</label>
       <input type="password" name="pin" id="tt-connect-pin" inputmode="numeric" autocomplete="off" required>
       <button class="primary" type="submit" ${enabled?"":"disabled"}>Connect TikTok</button>
-      <p class="hint">Connecting only grants access. No content is posted until a separate explicit publishing action is implemented and approved.</p>
+      <p class="hint">Connecting only grants access. No content is posted until you approve it separately with your PIN.</p>
     </form>`}
   <div class="step-card"><div class="eyebrow">Next step</div>
     <h3 style="margin:8px 0">Create your next post</h3>
     ${helpTip("Posting to TikTok", "Send a carousel or video to your inbox, then add music and publish in the TikTok app.")}
     <p class="inline-actions"><a class="btn" href="/new?preset=tiktok-carousel">+ TikTok carousel</a><a class="btn" href="/new?preset=tiktok-video">+ TikTok video</a><a class="btn" href="/">Open planner</a></p>
-    <p class="rail-note">Automatic TikTok scheduling is not enabled. Every TikTok transfer is a separate approval action, independent of your planner time.</p>
+    <p class="rail-note">Inbox transfers send on PIN approval. Direct Post can be scheduled: PIN approval queues it for the planner time, landing private while the app is unaudited.</p>
   </div>`;
   // Templates contain only escaped account fields or fixed server-defined strings.
   return html(page("TikTok settings",body,{login:session.login}));
