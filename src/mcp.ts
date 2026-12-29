@@ -175,7 +175,7 @@ const instagramSchema = z.object({
     zoom: z.number().min(1).max(INSTAGRAM_MAX_ZOOM).default(1).describe("Crop zoom, 1 to 4."),
     bg: z.enum(Object.keys(INSTAGRAM_BACKGROUNDS) as [InstagramBackground, ...InstagramBackground[]]).default("dark").describe("Pad background: dark (brand), black, white or parchment (brand)."),
   })).max(INSTAGRAM_MAX_ITEMS).default([]).describe("Carousel photos. Leave empty when video is set."),
-  video: z.string().min(1).nullable().optional().describe("Instagram Reel MP4: a private upload:// reference or an MP4 already on this post. Cannot combine with carousel items. Music already baked into the file is kept; Instagram carousel music cannot be attached through the API."),
+  video: z.string().min(1).nullable().optional().describe("Instagram Reel MP4: a private upload:// reference, or a GitHub MP4 that is also sent as the post video in draft_post or already belongs to this post in update_draft. Cannot combine with carousel items. Music already baked into the file is kept; Instagram carousel music cannot be attached through the API."),
 });
 
 const updateDraftSchema = z.object({
@@ -271,7 +271,7 @@ export async function handleUpdateDraft(
       if (nextTTVideo&&(nextTTImages??nextImages).length)errors.push("TikTok photos and video cannot be combined.");
       if (nextTTVideo&&checkVideoUrl(nextTTVideo))errors.push(checkVideoUrl(nextTTVideo)!);
       if (tiktok_images?.length)errors.push(...(await checkImages(env,tiktok_images)));
-      if (nextVideo && !fbNext && !cur.tiktok_enabled && instagram?.video !== nextVideo) errors.push("A video requires Facebook, TikTok or Instagram.");
+      if (nextVideo && !fbNext && !cur.tiktok_enabled && (instagramOn ? igNext?.video : null) !== nextVideo) errors.push("A video requires Facebook, TikTok or Instagram.");
       const nextTikTokCaption=tiktok_caption===undefined?cur.tiktok_caption:tiktok_caption;
       if(tiktok_caption!==undefined && !cur.tiktok_enabled) errors.push("TikTok caption requires the TikTok target.");
       if(tiktok_auto_music && !cur.tiktok_enabled) errors.push("TikTok auto music requires the TikTok target.");
