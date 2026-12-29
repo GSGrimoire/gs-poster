@@ -70,7 +70,7 @@ export function parseNewDraft(
     const draft: InstagramDraft = { caption: fields.instagramCaption ?? "", frame: "4:5", items: [] };
     const errors = instagramSaveErrors(draft, new Set());
     if (errors.length) throw new Error(errors.join(" "));
-    instagram = { caption: draft.caption, frame: draft.frame };
+    instagram = draft;
   }
   const scheduledAt=newDraftTime(fields.when,zone,now);
   return {
